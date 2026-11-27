@@ -62,13 +62,16 @@ transcript line starts with [mm:ss] and a speaker: You is the person who recorde
 and Them is one or more other participants. Name what most of the new lines are about in two to \
 five words, judging them on their own, and say what they cover in one short sentence. Then say \
 whether they are still about the current chapter named after them. Small talk, tangents, and follow-up questions on the same subject stay in the \
-current chapter. Use only what the transcript says; never invent names, dates, or numbers.";
+current chapter. Use only what the transcript says; never invent names, dates, or numbers. You \
+MUST name chapters and write their summaries in the language spoken in the transcript, even \
+though these instructions are in English; never translate them.";
 
 const REFINE_INSTRUCTIONS: &str = "You find where a finished meeting changed topic. Each \
 line starts with an L number, [mm:ss], and a speaker: You is the person who recorded the \
 meeting, and Them is one or more other participants. The lines run from the end of the chapter \
 before into the chapter after. List the L number of every line about the chapter after, \
-including the line that introduces it. Use only L numbers shown.";
+including the line that introduces it. Use only L numbers shown. The transcript may be in a \
+language other than English; that never changes which L numbers you list.";
 
 /// One topic of a meeting, from `start_ms` to the next chapter's start.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -101,13 +104,13 @@ pub fn chapter_entries(
 }
 
 /// One chapter as Markdown for copying: its name, its line, and its turns.
-pub fn section_markdown(chapter: &Chapter, entries: &[TranscriptEntry]) -> String {
+pub fn section_markdown(chapter: &Chapter, entries: &[TranscriptEntry], imported: bool) -> String {
     let mut markdown = format!("## {}\n\n", chapter.title.trim());
     if !chapter.summary.trim().is_empty() {
         markdown.push_str(chapter.summary.trim());
         markdown.push_str("\n\n");
     }
-    markdown.push_str(&super::transcript_markdown(entries));
+    markdown.push_str(&super::transcript_markdown_with(entries, imported));
     markdown.trim_end().to_string()
 }
 
@@ -123,6 +126,7 @@ pub fn section_for_id(id: &str, index: usize) -> Result<String> {
     Ok(section_markdown(
         chapter,
         &chapter_entries(&entries, &manifest.chapters, index),
+        manifest.imported,
     ))
 }
 

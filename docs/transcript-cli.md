@@ -17,6 +17,7 @@ hex meetings chapters latest --json
 hex meetings show 1790003000000-1005 --chapter 2
 hex meetings show latest --srt > call.srt
 hex meetings search 'release schedule'
+hex meetings search --meeting latest 'release schedule'
 ```
 
 ## History filters apply before the limit
@@ -124,9 +125,11 @@ are skipped, and blank lines and `-->` are removed from the text so a cue
 can't break.
 
 `meetings search QUERY` uses the MCP query's stemmed, fuzzy BM25 ranking over
-transcripts and stored notes. Quoted phrases constrain the search. `--since`,
-`--until`, and `--limit` (default 10, maximum 50) are supported; output is text.
-Search for a timestamp, then read around it with `show --from/--to`.
+transcripts and stored notes. Quoted phrases constrain the search. `--meeting ID`
+(exact ID, unique prefix, or `latest`) limits the search to one meeting.
+`--since`, `--until`, and `--limit` (default 10, maximum 50) are supported;
+output is text. Search for a timestamp, then read around it with
+`show --from/--to`.
 
 Exact stems clearly outrank fuzzy matches. Passages matching every unquoted
 term exactly come first, whatever their scores. Within each tier a prefix
@@ -154,6 +157,11 @@ it (0.3) unless they are common. Neither ever counts as an exact match.
 Debug builds retain `meeting record`, `watch`, `probe`, `transcribe`, and other
 developer commands. Their `meeting list/show` commands use the read-only query
 path too. The plural `meetings` commands are available in release builds.
+`meetings delete <id>` is the one that writes: it moves nothing itself but
+asks the running Hex to move the meeting's exported Markdown and its recording
+folder to the Trash, as the pane's Delete does, and refuses while the meeting
+still records, transcribes, writes notes, or waits for its final transcript
+([cli.md](cli.md#commands)). Everything above only reads.
 
 ## JSON version 1
 
@@ -165,7 +173,9 @@ present as `null`, except `raw_text`, which is omitted without `--raw`,
 is omitted unless Labs › Keep recordings still holds the entry's audio file,
 `range`, which
 is omitted without `--from` or `--to`, `chapters`, which is omitted when a
-meeting has none, and `chapter`, which is omitted without `--chapter`.
+meeting has none, `chapter`, which is omitted without `--chapter`. `yearly`
+is always present in `hex history stats` output, which refuses while Labs ›
+Dictation stats is off.
 JSON goes to stdout; errors go to stderr with a nonzero exit status. Empty
 results are successful responses. `truncated` reports the query's output limit,
 not data already expired or evicted from the store.
@@ -195,13 +205,24 @@ type HistoryStats = { // hex history stats --json
   dictations: number
   words: number
   audio_ms: number
+  typing_wpm: number // the typing speed time_saved_ms assumes; saved as typing_wpm, 40 by default
+  time_saved_ms: number // words / typing_wpm minutes minus audio_ms, floored at 0
   words_per_minute: number | null // null without recorded audio
   changed_by_output: number
   streak_days: number
   active_days: number
+  hours: number[] // 24 local hours, index 0 = midnight
+  busiest_hour: number | null // 0–23, the earliest hour on a tie
   daily: { day: number; dictations: number }[] // the last 30 local days, oldest first, zero on empty days, always ending today; empty when nothing matches; day is days since 1970-01-01, local time
   top_apps: { application: string; dictations: number }[] // at most 5, most first
   output_time: { profile: string; runs: number; median_ms: number; slowest_ms: number }[] // the 4 most run modes; an even count's median is the mean of its two middle runs, rounded down; fallback and transformation-only runs are left out
+  yearly: { // always present; the command refuses while Labs › Dictation stats is off
+    dictations: number // every kept day, not only what History still retains
+    words: number
+    audio_ms: number
+    hours: number[] // 24 local hours across every kept day
+    days: { day: number; dictations: number; words: number; audio_ms: number; hours: number[] }[] // at most 400 days, oldest first
+  }
 }
 
 type Meeting = {

@@ -9,13 +9,13 @@
 
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
-use rune::{Cx, El, TextEdit, Tx, col, row, text};
+use rune::{El, TextEdit, Tx, col, row, text};
 use rune_kit::{Menu as KitMenu, MenuItem, Placement, Select, SelectAppearance, TextInput};
 
 use super::controls::{ButtonKind, Paint, button};
 use super::list_detail::{self as ld, Item};
 use super::lists::{Tone, error_panel, section_label, small_button};
-use super::{Menu, Ui};
+use super::{Menu, Modal, Pane, Ui};
 use crate::desktop::i18n::{event_age, tr, tr_fill, tr_named};
 use crate::history::playback::Playback;
 use crate::history::stats::{AppCount, DayCount, HistoryStats, ProfileOutputTime};
@@ -23,18 +23,23 @@ use crate::history::{History, HistoryEntry, HistoryKind, HistoryRetention, Trans
 use crate::transcription::models::TranscriptionModelId;
 
 mod audio;
+mod heatmap;
 mod selection;
 mod stats;
+#[cfg(all(target_os = "macos", hex_capture))]
+pub(super) mod unified;
 
 pub(super) use self::audio::AudioCopy;
 use self::audio::copy_audio;
-pub(super) use self::stats::close_stats;
+pub(super) use self::stats::modal as stats_modal;
 
 #[derive(Default)]
 pub(super) struct HistoryPane {
+    #[cfg(all(target_os = "macos", hex_capture))]
+    pub(super) unified: unified::Pane,
     store: Option<History>,
     pub(super) entries: Vec<HistoryEntry>,
-    search: TextEdit,
+    pub(super) search: TextEdit,
     /// The query the entries were loaded for.
     searched: String,
     /// The store's revision the entries were loaded at; `None` before the
@@ -49,14 +54,20 @@ pub(super) struct HistoryPane {
     error: Option<String>,
     /// Labs › Dictation stats: every retained entry summed up, while on.
     pub(super) stats: Option<HistoryStats>,
-    /// The stats dialog is open.
-    pub(super) stats_open: bool,
+    /// Labs › Dictation stats' daily rollup that outlives retention, read
+    /// only while the lab is on.
+    pub(super) usage: Option<crate::history::usage::Usage>,
+    /// The stats dialog's typing speed while its slider is dragged, before
+    /// the release saves it.
+    pub(super) typing_speed_drag: Option<u32>,
+    /// The saved typing speed the stats compared against when last read.
+    typing_wpm: u32,
     /// Every selected entry, when several are, and the Delete confirmation
     /// while the card shows one.
     pub(super) selection: selection::Selection,
     /// Labs › Keep recordings: the installed models Transcribe again
     /// offers, read when its menu opens.
-    models: Vec<(TranscriptionModelId, &'static str)>,
+    models: Vec<(TranscriptionModelId, std::borrow::Cow<'static, str>)>,
     /// The latest Transcribe again, for one entry.
     pub(super) again: Option<Again>,
     /// A model chosen for Transcribe again that takes a language hint,
@@ -76,7 +87,7 @@ pub(super) struct HistoryPane {
 pub(super) struct Pending {
     pub(super) id: u64,
     model: TranscriptionModelId,
-    name: &'static str,
+    name: String,
     pub(super) language: String,
 }
 
@@ -111,20 +122,23 @@ impl HistoryPane {
     /// The host's store; `None` when it could not open one.
     pub(super) fn shared(store: Option<History>) -> Self {
         Self {
+            #[cfg(all(target_os = "macos", hex_capture))]
+            unified: unified::Pane::live(),
             error: store
                 .is_none()
                 .then(|| tr("History could not be loaded.").to_string()),
             store,
+            typing_wpm: crate::app_settings::DEFAULT_TYPING_WPM,
             ..Self::default()
         }
     }
 
     /// Refreshes the bounded snapshot for the current query, and the stats.
     /// A reload, as entering the pane does, stops any Delete… confirmation.
-    pub(super) fn reload(&mut self) {
+    pub(super) fn reload(&mut self, stats_on: bool) {
         self.delete_armed = None;
         self.reload_entries();
-        self.reload_stats();
+        self.reload_stats(stats_on);
     }
 
     fn reload_entries(&mut self) {
@@ -155,9 +169,14 @@ impl HistoryPane {
         }
     }
 
-    /// Escape: Delete… stops asking. Returns whether it was asking.
-    pub(super) fn cancel_delete(&mut self) -> bool {
-        self.delete_armed.take().is_some()
+    /// Escape or Cancel: Delete… stops asking and returns focus to it.
+    pub(super) fn cancel_delete(&mut self, tx: &mut Tx) -> bool {
+        if self.delete_armed.take().is_some() {
+            tx.focus("history-delete", tx.focus_visible());
+            true
+        } else {
+            false
+        }
     }
 
     /// Delete… asks for `id`, and stops any other confirmation.
@@ -166,33 +185,62 @@ impl HistoryPane {
         self.delete_armed = Some(id);
     }
 
-    /// Sums up every retained entry, only while Labs › Dictation stats is
-    /// on; off, nothing is read for it.
-    fn reload_stats(&mut self) {
+    /// Sums up every retained entry and reads the daily rollup, only while
+    /// Labs › Dictation stats is on; off, nothing is read for it. `stats_on`
+    /// is the window's own switch, never the process-wide mirror, so a test
+    /// that applies another setting can't close this window's dialog.
+    pub(super) fn reload_stats(&mut self, stats_on: bool) {
         self.stats = match &self.store {
-            Some(store) if crate::labs::history_stats() => Some(store.stats()),
+            Some(store) if stats_on => Some(store.stats(self.typing_wpm)),
             _ => None,
         };
-        if self
-            .stats
+        self.usage = match &self.store {
+            Some(store) if stats_on => Some(store.usage()),
+            _ => None,
+        };
+    }
+
+    /// Whether the dialog has anything to show: retained dictations, or the
+    /// Labs › Dictation stats rollup.
+    pub(super) fn has_stats(&self) -> bool {
+        self.stats
             .as_ref()
-            .is_none_or(|stats| stats.dictations == 0)
-        {
-            self.stats_open = false;
-        }
+            .is_some_and(|stats| stats.dictations > 0)
+            || self
+                .usage
+                .as_ref()
+                .is_some_and(|usage| usage.dictations() > 0)
+    }
+
+    /// Whether a rollup file exists, so Clear all history can still delete
+    /// it when no entry is retained.
+    pub(super) fn has_usage(&self) -> bool {
+        self.store.as_ref().is_some_and(History::has_usage)
     }
 
     /// While the pane shows, picks up new dictations and search edits. It
     /// searches again only when the query or the store's revision changed,
     /// and sums the stats again when the entries or the toggle changed, or
     /// once when the dialog closes because the stats emptied.
-    pub(super) fn poll(&mut self, visible: bool, keep_audio: bool) -> bool {
+    pub(super) fn poll(
+        &mut self,
+        visible: bool,
+        keep_audio: bool,
+        stats_on: bool,
+        typing_wpm: u32,
+    ) -> bool {
         let answered = self.poll_again();
         // Playback's answer returns the card to Play; it is not a reason to
         // read the stats again.
         let played = self.poll_playback();
         let copied = self.poll_audio();
         let mut changed = false;
+        let typing_wpm = crate::app_settings::clamp_typing_wpm(typing_wpm);
+        if self.typing_wpm != typing_wpm {
+            self.typing_wpm = typing_wpm;
+            self.reload_stats(stats_on);
+            changed = true;
+        }
         // A playback belongs to the card that shows its Stop: leaving the
         // entry or History, turning the lab off, or hiding the window
         // quietly ends it.
@@ -205,19 +253,6 @@ impl HistoryPane {
             }
             changed = true;
         }
-        // The dialog belongs to the pane and its switch: leaving History,
-        // turning Dictation stats off, or emptying the stats closes it.
-        if self.stats_open
-            && (!visible
-                || !crate::labs::history_stats()
-                || self
-                    .stats
-                    .as_ref()
-                    .is_none_or(|stats| stats.dictations == 0))
-        {
-            self.stats_open = false;
-            changed = true;
-        }
         let Some(store) = self.store.as_ref().filter(|_| visible) else {
             return answered || played || copied || changed;
         };
@@ -227,8 +262,8 @@ impl HistoryPane {
             self.reload_entries();
             changed |= self.entries != previous;
         }
-        if changed || self.stats.is_some() != crate::labs::history_stats() {
-            self.reload_stats();
+        if changed || self.stats.is_some() != stats_on || self.usage.is_some() != stats_on {
+            self.reload_stats(stats_on);
             return true;
         }
         answered || played || copied || changed
@@ -270,6 +305,7 @@ impl HistoryPane {
         let entry =
             |id: u64, minutes: u64, kind, raw: &str, final_text: &str, app: Option<&str>| {
                 HistoryEntry {
+                    cancelled: false,
                     id,
                     timestamp_ms: now - minutes * 60_000 - 30_000,
                     kind,
@@ -322,12 +358,54 @@ impl HistoryPane {
                 ),
             ],
             selected: Some(2),
+            typing_wpm: crate::app_settings::DEFAULT_TYPING_WPM,
             ..Self::default()
         }
     }
 
     pub(super) fn fixture_empty() -> Self {
         Self::default()
+    }
+
+    /// The Labs › Dictation stats rollup for the previews and tests: a year
+    /// of days with quiet spells, weekends, and one long streak.
+    pub(super) fn fixture_usage() -> crate::history::usage::Usage {
+        use crate::history::usage::{Usage, UsageDay};
+        let today = crate::history::stats::local_day(crate::history::now_ms());
+        let days: Vec<UsageDay> = (0..371)
+            .map(|offset| {
+                let day = today - 370 + offset;
+                // 1970-01-01 was a Thursday; 3 makes Monday 0.
+                let weekday = (day + 3).rem_euclid(7);
+                let weekend = weekday >= 5;
+                let band = offset as u64;
+                let count = if (offset / 37) % 5 == 4 {
+                    0
+                } else if weekend {
+                    band % 3
+                } else {
+                    1 + (band * 7 % 11)
+                };
+                let busiest = 9 + (band % 9) as usize;
+                let mut hours = [0_u64; 24];
+                if count > 0 {
+                    hours[busiest] = count;
+                    for (hour, slot) in hours.iter_mut().enumerate() {
+                        if hour != busiest {
+                            *slot = (band + hour as u64) % 2;
+                        }
+                    }
+                }
+                UsageDay {
+                    day,
+                    dictations: count,
+                    words: count * 42,
+                    audio_ms: count * 7_000,
+                    hours,
+                }
+            })
+            .collect();
+        Usage::from_days(days)
     }
 
     /// Two entries selected, for the preview's card.
@@ -358,10 +436,21 @@ impl HistoryPane {
             dictations: 1_284,
             words: 128_402,
             audio_ms: 720_000,
+            typing_wpm: crate::app_settings::DEFAULT_TYPING_WPM,
+            time_saved_ms: crate::history::stats::time_saved_ms(
+                128_402,
+                720_000,
+                crate::app_settings::DEFAULT_TYPING_WPM,
+            ),
             words_per_minute: Some(123),
             changed_by_output: 34,
             streak_days: 9,
             active_days: 21,
+            hours: [
+                0, 0, 0, 0, 0, 1, 2, 8, 26, 74, 118, 96, 64, 83, 127, 109, 72, 48, 31, 22, 18, 12,
+                6, 2,
+            ],
+            busiest_hour: Some(14),
             daily,
             top_apps: vec![
                 AppCount {
@@ -423,7 +512,7 @@ fn set_retention(ui: &mut Ui, retention: HistoryRetention) {
     if !ui.update(|settings| settings.history_retention = retention) {
         return;
     }
-    ui.history.reload();
+    ui.history.reload(ui.settings.labs.history_stats);
 }
 
 fn clear(ui: &mut Ui) {
@@ -437,7 +526,7 @@ fn clear(ui: &mut Ui) {
         if let Err(error) = store.clear() {
             ui.history.error = Some(error.to_string());
         }
-        ui.history.reload();
+        ui.history.reload(ui.settings.labs.history_stats);
     } else {
         ui.history.entries.clear();
         ui.history.selected = None;
@@ -447,7 +536,7 @@ fn clear(ui: &mut Ui) {
 
 /// The models Transcribe again can use: every available one that is
 /// installed for the language it would run in.
-fn installed_models(ui: &Ui) -> Vec<(TranscriptionModelId, &'static str)> {
+fn installed_models(ui: &Ui) -> Vec<(TranscriptionModelId, std::borrow::Cow<'static, str>)> {
     crate::transcription::models::all_models()
         .into_iter()
         .filter(|model| model.available())
@@ -455,7 +544,7 @@ fn installed_models(ui: &Ui) -> Vec<(TranscriptionModelId, &'static str)> {
             let selection = ui.settings.transcription_for_model(model.id);
             crate::transcription::models::is_installed(model, &selection.language)
         })
-        .map(|model| (model.id, model.name))
+        .map(|model| (model.id, model.name.clone()))
         .collect()
 }
 
@@ -470,7 +559,7 @@ pub(super) fn language_choices(model: TranscriptionModelId) -> Option<Vec<&'stat
 
 /// A model chosen from Transcribe again's menu: one that takes a language
 /// waits for it, starting at the saved language; any other runs at once.
-pub(super) fn choose_model(ui: &mut Ui, id: u64, model: TranscriptionModelId, name: &'static str) {
+pub(super) fn choose_model(ui: &mut Ui, id: u64, model: TranscriptionModelId, name: &str) {
     ui.open = None;
     let Some(choices) = language_choices(model) else {
         ui.history.pending = None;
@@ -486,7 +575,7 @@ pub(super) fn choose_model(ui: &mut Ui, id: u64, model: TranscriptionModelId, na
     ui.history.pending = Some(Pending {
         id,
         model,
-        name,
+        name: name.to_owned(),
         language,
     });
 }
@@ -498,7 +587,7 @@ fn transcribe_pending(ui: &mut Ui) {
             ui,
             pending.id,
             pending.model,
-            pending.name,
+            &pending.name,
             Some(&pending.language),
         );
     }
@@ -607,7 +696,7 @@ fn replace(ui: &mut Ui, id: u64) {
             return;
         }
         ui.history.again = None;
-        ui.history.reload();
+        ui.history.reload(ui.settings.labs.history_stats);
     } else if let Some(entry) = ui.history.entries.iter_mut().find(|entry| entry.id == id) {
         entry.replace(transcript, crate::history::now_ms());
         ui.history.again = None;
@@ -621,7 +710,7 @@ fn restore(ui: &mut Ui, id: u64, index: usize) {
         if let Err(error) = store.restore_version(id, index) {
             ui.history.error = Some(error.to_string());
         }
-        ui.history.reload();
+        ui.history.reload(ui.settings.labs.history_stats);
     } else if let Some(entry) = ui.history.entries.iter_mut().find(|entry| entry.id == id) {
         entry.restore(index);
     }
@@ -633,7 +722,7 @@ fn delete(ui: &mut Ui, id: u64) {
         if let Err(error) = store.delete(id) {
             ui.history.error = Some(error.to_string());
         }
-        ui.history.reload();
+        ui.history.reload(ui.settings.labs.history_stats);
     } else {
         ui.history.entries.retain(|entry| entry.id != id);
         ui.history.selected = None;
@@ -641,8 +730,32 @@ fn delete(ui: &mut Ui, id: u64) {
     }
 }
 
+/// Polls History and closes the Dictation stats dialog when leaving History,
+/// turning the lab off, or emptying the stats.
+pub(super) fn poll(ui: &mut Ui) -> bool {
+    let visible = ui.pane == Pane::History
+        && !ui.labs_open
+        && ui.window.as_ref().is_none_or(rune::AppHandle::is_visible);
+    let stats_on = ui.settings.labs.history_stats;
+    let mut changed = ui.history.poll(
+        visible,
+        ui.settings.labs.keep_recordings,
+        stats_on,
+        ui.settings.typing_wpm,
+    );
+    if ui.is_modal(Modal::HistoryStats) && (!visible || !stats_on || !ui.history.has_stats()) {
+        ui.close_modal_if(Modal::HistoryStats);
+        changed = true;
+    }
+    changed
+}
+
 /// The header's retention menu and the list + detail body.
-pub(super) fn pane(ui: &Ui, p: Paint, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> (Vec<El>, El) {
+pub(super) fn pane(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> (Vec<El>, El) {
+    #[cfg(all(target_os = "macos", hex_capture))]
+    if ui.history.unified.enabled {
+        return unified::view(ui, p, layer);
+    }
     let pane = &ui.history;
     let actions = header_actions(ui, p, layer);
     let mut notices = Vec::new();
@@ -685,6 +798,7 @@ pub(super) fn pane(ui: &Ui, p: Paint, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> (
                             title: entry.final_text.replace('\n', " "),
                             meta,
                             meta_ink: None,
+                            note: None,
                             time: event_age(entry.timestamp_ms),
                             hover: vec![copy_action(ui, p, id, true)],
                             selected,
@@ -715,9 +829,6 @@ pub(super) fn pane(ui: &Ui, p: Paint, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> (
             ld::body(p, "history-body", column, detail(ui, p, layer))
         }
     };
-    if let Some(modal) = stats::modal(ui, p, cx) {
-        layer.extend(modal);
-    }
     (
         actions,
         col()
@@ -725,6 +836,7 @@ pub(super) fn pane(ui: &Ui, p: Paint, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> (
             .grow(1.0)
             .shrink()
             .children((!notices.is_empty()).then(|| ld::notices(notices)))
+            .children(stats::strip(ui, p))
             .child(body),
     )
 }
@@ -743,12 +855,22 @@ fn kept_label(retention: HistoryRetention) -> String {
 /// where that lab shows, and Clear all history… last. Once Clear all is
 /// chosen, the menu gives way to its confirmation until it is answered.
 fn header_actions(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> Vec<El> {
+    let (confirm_clear, offer_clear) = (tr("Clear all history"), tr("Clear all history…"));
+    #[cfg(all(target_os = "macos", hex_capture))]
+    let (confirm_clear, offer_clear) = if ui.history.unified.enabled {
+        (
+            tr("Clear dictation history"),
+            tr("Clear dictation history…"),
+        )
+    } else {
+        (confirm_clear, offer_clear)
+    };
     if ui.history.clear_armed {
         return vec![
             button(
                 p,
                 "history-confirm-clear",
-                tr("Clear all history"),
+                confirm_clear,
                 ButtonKind::Danger,
                 |ui: &mut Ui, _| clear(ui),
             ),
@@ -806,9 +928,11 @@ fn header_actions(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> Vec<El> {
                 }),
         );
     }
-    let nothing = ui.history.entries.is_empty() && ui.history.searched.trim().is_empty();
+    let nothing = ui.history.entries.is_empty()
+        && ui.history.searched.trim().is_empty()
+        && !ui.history.has_usage();
     menu = menu.separator().item(
-        MenuItem::new(tr("Clear all history…"))
+        MenuItem::new(offer_clear)
             .danger(true)
             .disabled(nothing)
             .on_select(|ui: &mut Ui| {
@@ -817,13 +941,7 @@ fn header_actions(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> Vec<El> {
             }),
     );
     let menu = menu.build(p.k, layer);
-    if ui.settings.labs.history_stats
-        && ui
-            .history
-            .stats
-            .as_ref()
-            .is_some_and(|stats| stats.dictations > 0)
-    {
+    if ui.settings.labs.history_stats && ui.history.has_stats() {
         return vec![
             row()
                 .key("history-actions")
@@ -835,8 +953,7 @@ fn header_actions(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> Vec<El> {
                     tr("Stats"),
                     ButtonKind::Secondary,
                     |ui: &mut Ui, _| {
-                        ui.open = None;
-                        ui.history.stats_open = true;
+                        ui.open_modal(Modal::HistoryStats);
                     },
                 )),
         ];
@@ -994,7 +1111,7 @@ fn detail(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
         row()
             .key("delete-confirm")
             .gap(8.0)
-            .pt(14.0)
+            .pt(12.0)
             .child(button(
                 p,
                 "history-confirm-delete",
@@ -1007,7 +1124,9 @@ fn detail(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
                 "history-cancel-delete",
                 tr("Cancel"),
                 ButtonKind::Secondary,
-                |ui: &mut Ui, _| ui.history.delete_armed = None,
+                |ui: &mut Ui, tx| {
+                    ui.history.cancel_delete(tx);
+                },
             ))
     });
     if !armed {
@@ -1017,7 +1136,10 @@ fn detail(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
             "history-delete",
             ld::TRASH_ICON,
             tr("Delete…"),
-            move |ui: &mut Ui, _| ui.history.arm_delete(id),
+            move |ui: &mut Ui, tx| {
+                ui.history.arm_delete(id);
+                tx.focus("history-cancel-delete", tx.focus_visible());
+            },
         ));
     }
     col()
@@ -1038,7 +1160,12 @@ fn detail(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
 fn again_section(ui: &Ui, p: Paint, id: u64, layer: &mut Vec<El>) -> El {
     let again = ui.history.again.as_ref().filter(|again| again.id == id);
     let running = again.is_some_and(|again| again.worker.is_some());
-    let labels: Vec<&str> = ui.history.models.iter().map(|(_, name)| *name).collect();
+    let labels: Vec<&str> = ui
+        .history
+        .models
+        .iter()
+        .map(|(_, name)| name.as_ref())
+        .collect();
     let current = match again {
         Some(again) if running => tr_fill("Transcribing with {}…", &again.model),
         _ => tr("Transcribe again").to_string(),
@@ -1057,9 +1184,14 @@ fn again_section(ui: &Ui, p: Paint, id: u64, layer: &mut Vec<El>) -> El {
         })
         .on_close(|ui: &mut Ui| ui.open = None)
         .on_choose(move |ui: &mut Ui, choice: &str, _: &mut Tx| {
-            if let Some(&(model, name)) = ui.history.models.iter().find(|(_, name)| *name == choice)
-            {
-                choose_model(ui, id, model, name);
+            let chosen = ui
+                .history
+                .models
+                .iter()
+                .find(|(_, name)| name == choice)
+                .map(|(model, name)| (*model, name.to_string()));
+            if let Some((model, name)) = chosen {
+                choose_model(ui, id, model, &name);
             }
         })
         .build(p.k, layer)
@@ -1076,23 +1208,26 @@ fn again_section(ui: &Ui, p: Paint, id: u64, layer: &mut Vec<El>) -> El {
                 .child(section_label(p, "label", tr("Saved recording")).grow(1.0))
                 // Labs › Copy dictation audio: the kept WAV as a file on the
                 // clipboard, ready to attach.
-                .children(ui.settings.labs.copy_dictation_audio.then(|| {
-                    let audio = ui.history.audio.as_ref().filter(|audio| audio.id == id);
-                    let copying = audio.is_some_and(|audio| audio.worker.is_some());
-                    let copied = audio.is_some_and(|audio| matches!(audio.result, Some(Ok(()))));
-                    small_button(
-                        p,
-                        "again-copy-audio",
-                        if copying {
-                            tr("Copying…")
-                        } else if copied {
-                            tr("Copied")
-                        } else {
-                            tr("Copy audio")
-                        },
-                        move |ui: &mut Ui, _| copy_audio(ui, id),
-                    )
-                }))
+                .children(
+                    crate::labs::copy_dictation_audio_enabled(&ui.settings).then(|| {
+                        let audio = ui.history.audio.as_ref().filter(|audio| audio.id == id);
+                        let copying = audio.is_some_and(|audio| audio.worker.is_some());
+                        let copied =
+                            audio.is_some_and(|audio| matches!(audio.result, Some(Ok(()))));
+                        small_button(
+                            p,
+                            "again-copy-audio",
+                            if copying {
+                                tr("Copying…")
+                            } else if copied {
+                                tr("Copied")
+                            } else {
+                                tr("Copy audio")
+                            },
+                            move |ui: &mut Ui, _| copy_audio(ui, id),
+                        )
+                    }),
+                )
                 .child(small_button(
                     p,
                     "again-play",
@@ -1225,7 +1360,7 @@ fn language_row(ui: &Ui, p: Paint, pending: &Pending, layer: &mut Vec<El>) -> El
     let current = tr_named(
         "{model} · Language: {language}",
         &[
-            ("model", pending.name),
+            ("model", pending.name.as_str()),
             ("language", language_name(&pending.language)),
         ],
     );

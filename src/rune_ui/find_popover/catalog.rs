@@ -7,11 +7,11 @@ use crate::labs::Feature;
 pub(super) fn entries(ui: &Ui) -> Vec<Entry> {
     let caps = ui.platform.caps;
     let mut all = Vec::new();
-    let mut add = |pane: Pane, key, advanced, title, about| {
+    let mut add = |pane: Pane, key, advanced, title, about: &'static str| {
         all.push(Entry {
             link: Link::Setting(pane, key, advanced),
             title,
-            about,
+            about: about.into(),
             path: if advanced {
                 format!("{} › {}", pane.title(), tr("Advanced"))
             } else {
@@ -56,6 +56,15 @@ pub(super) fn entries(ui: &Ui) -> Vec<Entry> {
                 false,
                 tr("Second dictation shortcut"),
                 tr("Dictates like the shortcut above"),
+            );
+        }
+        if Feature::ModelSwitchShortcut.on(&ui.settings) {
+            add(
+                g,
+                "model-switch-shortcut",
+                false,
+                tr("Model switch shortcut"),
+                tr("Swaps dictation to the other model, and back"),
             );
         }
         #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -147,7 +156,7 @@ pub(super) fn entries(ui: &Ui) -> Vec<Entry> {
     if caps.dock_icon {
         add(g, "dock-icon", true, tr("Show Dock icon"), "");
     }
-    add(g, "sound-volume", true, tr("Sound volume"), "");
+    add(g, "sound-set", true, tr("Sound volume"), "");
     add(
         g,
         "sound-set",

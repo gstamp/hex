@@ -236,14 +236,6 @@ impl AppSettings {
         }
         settings.apply_one_time_migrations();
         settings.normalize_transcription_recents();
-        // Labs › Browser access to the local API: an entry that isn't an
-        // absolute HTTP(S) origin is ignored, never widened into a match.
-        let origins =
-            crate::app_settings::normalize_browser_origins(&settings.labs.api_browser_origins);
-        if origins != settings.labs.api_browser_origins {
-            warn("labs.api_browser_origins", "not an http(s) origin");
-            settings.labs.api_browser_origins = origins;
-        }
         settings
             .keyboard_model_switching
             .mappings
@@ -405,6 +397,7 @@ impl AppSettings {
                         "meeting_descriptive_filenames",
                         "meeting_notes_file",
                         "expire_meeting_audio",
+                        "yearly_stats",
                     ][..],
                 ),
             ] {
@@ -430,6 +423,8 @@ impl AppSettings {
         let mut saved = saved.map_or_else(Self::default, |data| decode(data).0);
         // A file from before `meetings.summaries` keeps its choice under a lock.
         saved.migrate_meeting_summaries();
+        // A file from before Yearly stats merged keeps its choice too.
+        saved.migrate_yearly_stats_lab();
         let mut written = self.clone();
         policy.keep_saved(&mut written, &saved);
         Cow::Owned(written)

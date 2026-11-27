@@ -7,30 +7,36 @@ use super::{Audience, Feature, Os};
 
 impl Feature {
     /// Whether Hex's website lists it: every public build has it. Dev
-    /// features are left out, and so are the ones only builds with the
-    /// capture build option show.
+    /// features are left out, and so are the labs that only matter once
+    /// Annotate is on.
     const fn on_the_web(self) -> bool {
         matches!(self.audience(), Audience::Everyone)
             && !matches!(
                 self,
                 Self::Screenshots
                     | Self::AnnotateReplay
+                    | Self::AnnotatePointerScreen
                     | Self::CopyCaptureZip
                     | Self::ArtifactUpload
+                    | Self::AnnotateAgentTools
+                    | Self::AnnotateAgentInstall
             )
     }
 
     /// The summary the website lists. A Labs card's `summary` names the keys
-    /// its own OS has (the special-keys lab's Windows build lists Insert
+    /// its own OS has (the special-keys lab's Windows build lists Caps Lock
     /// through Page Down), so a lab whose line depends on the OS is fixed to
     /// one line here, and `site/src/labs.json` is the same file on every OS.
     const fn web_summary(self) -> &'static str {
         match self {
             Self::StandaloneSpecialKeys => {
-                "Use a special key alone as a shortcut: Insert, Home, End, Page Up, or Page Down on Windows, and Menu, Pause, or Scroll Lock on Linux"
+                "Use a special key alone as a shortcut: Caps Lock, Insert, Home, End, Page Up, or Page Down on Windows, and Menu, Pause, or Scroll Lock on Linux"
             }
             Self::HoldThroughKeys => {
                 "If a shortcut is made only of Option, Command, Shift, Control, or Globe, with no letter or number key, pressing another key or clicking after the first second no longer ends the dictation; let go to finish"
+            }
+            Self::StopAnyCallRecording => {
+                "Also stop an offered or by-hand call recording 30 s after its call app leaves the microphone, even with Stop when the call ends off; on macOS a calendar reminder's recording stops the same way"
             }
             _ => self.summary(),
         }
@@ -120,8 +126,11 @@ mod tests {
             Feature::VoiceFilter,
             Feature::Screenshots,
             Feature::AnnotateReplay,
+            Feature::AnnotatePointerScreen,
             Feature::CopyCaptureZip,
             Feature::ArtifactUpload,
+            Feature::AnnotateAgentTools,
+            Feature::AnnotateAgentInstall,
         ] {
             assert!(!feature.on_the_web(), "{}", feature.name());
         }
