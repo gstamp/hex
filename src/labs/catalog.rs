@@ -80,6 +80,7 @@ impl Feature {
             | Self::PrintStart
             | Self::VoicePrompt
             | Self::CopyCaptureZip
+            | Self::ArtifactUpload
             | Self::ShellCompletions
             | Self::YoloMode
             | Self::CursorContext
@@ -161,7 +162,7 @@ impl Feature {
             Self::CalendarMenu => 20261114,
             Self::CopyDictationAudio | Self::MicrophoneKeyAlone => 20261115,
             Self::StopPhrase | Self::HoldThroughKeys => 20261116,
-            Self::ModesEditor => 20261118,
+            Self::ArtifactUpload | Self::ModesEditor => 20261118,
         }
     }
 
@@ -307,6 +308,7 @@ impl Feature {
             | Self::ApiBrowserAccess
             | Self::VoicePrompt
             | Self::CopyCaptureZip
+            | Self::ArtifactUpload
             | Self::SpeakersOnly
             | Self::ShellCompletions
             | Self::YoloMode
@@ -386,6 +388,7 @@ impl Feature {
             Self::PrintStart => "print-start",
             Self::VoicePrompt => "voice-prompt",
             Self::CopyCaptureZip => "copy-capture-zip",
+            Self::ArtifactUpload => "artifact-upload",
             Self::ShellCompletions => "shell-completions",
             Self::YoloMode => "yolo-mode",
             Self::CursorContext => "cursor-context",
@@ -468,6 +471,7 @@ impl Feature {
             Self::PrintStart => "labs.print_start",
             Self::VoicePrompt => "labs.voice_prompt",
             Self::CopyCaptureZip => "labs.copy_capture_zip",
+            Self::ArtifactUpload => "labs.artifact_upload",
             Self::ShellCompletions => "labs.shell_completions",
             Self::YoloMode => "labs.yolo_mode",
             Self::CursorContext => "labs.cursor_context",

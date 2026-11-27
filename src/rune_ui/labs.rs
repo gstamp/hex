@@ -905,6 +905,7 @@ fn row_key(lab: Lab) -> &'static str {
         Feature::Screenshots => "lab-screenshots",
         Feature::AnnotateReplay => "lab-annotate-replay",
         Feature::CopyCaptureZip => "lab-copy-capture-zip",
+        Feature::ArtifactUpload => "lab-artifact-upload",
         Feature::MeetingImport => "lab-meeting-import",
         Feature::OpenCodeInWsl => "lab-opencode-in-wsl",
         Feature::ShellCompletions => "lab-shell-completions",

@@ -918,6 +918,22 @@ What a send carries                      // capture.send (router opencode::send_
     on OpenCode V2 stored the contact sheet and keyframe as inline image/png (before one-sheet)
     (2026-10-29)
 
+Uploading a capture for a remote agent     // capture.upload; Labs › Upload captures, off by default
+├── With the lab on and `capture.artifact_server_url` set, the capture-finish
+│   thread zips the whole bundle (video, audio, frames, scrawl.json,
+│   summary.md) and PUT it to `<url>/artifacts/hex-<bundle>-<n>.zip` before the
+│   clipboard copy and routing, so the URL is in the first message;
+│   `capture.artifact_server_token`, when set, is sent as a bearer token and
+│   never logged. The upload is bounded to 20 s
+├── The URL goes into a sidecar in the bundle and is appended to the message
+│   Hex sends or pastes ("Artifact (full capture): …"), so an agent on another
+│   machine fetches it with its own tools; the inline contact sheet stays
+├── Upload is best effort: a failure leaves the local bundle, clipboard copy,
+│   paste, send, and routing exactly as they were; a full bundle over 1 GiB is
+│   refused with a log. The local bundle remains the source of truth
+└── Check: capture_host/upload unit tests (whole-bundle zip, safe flat IDs,
+    URL injection); not yet observed in a real remote-agent session
+
 Where it goes                            // capture.route; capture.routing's autoSend on
 ├── Once recording starts -> a capture-look thread reads the tab,
 │   terminal, and sessions in front (Scrawl's router, in Hex's process, with
@@ -1077,7 +1093,8 @@ Sources: [capture_host.rs](../../src/capture_host.rs), the tap in
 [hosted_input.rs](../../crates/capture/src/hosted_input.rs), the sink in
 [dictation/audio.rs](../../src/dictation/audio.rs),
 `transcribe_with_words` in [parakeet.rs](../../src/parakeet.rs), routing in
-[capture_host/routing.rs](../../src/capture_host/routing.rs), the CLI's reads in
+[capture_host/routing.rs](../../src/capture_host/routing.rs), the artifact upload in
+[capture_host/upload.rs](../../src/capture_host/upload.rs), the CLI's reads in
 [capture_host/library.rs](../../src/capture_host/library.rs), the 15 s replay
 buffer in [capture_host/replay.rs](../../src/capture_host/replay.rs) and
 [capture_host/replay/sck.rs](../../src/capture_host/replay/sck.rs), the phone finish

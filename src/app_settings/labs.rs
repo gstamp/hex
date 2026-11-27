@@ -187,6 +187,9 @@ pub struct LabsSettings {
     /// A written Annotate capture copies as one light zip file (macOS,
     /// Linux, and Windows).
     pub copy_capture_zip: bool,
+    /// A finished Annotate capture uploads as one zip to an artifact server
+    /// and its URL joins the message sent or pasted to an agent.
+    pub artifact_upload: bool,
     /// Meetings offers Import audio…: a local audio file becomes a meeting (macOS).
     pub meeting_import: bool,
     /// With `labs.annotate_replay` on, keeps a rolling 15 s display buffer via `SCClipBufferingOutput` (macOS 27+).
@@ -409,6 +412,7 @@ impl Default for LabsSettings {
             gnome_annotate: false,
             screenshots: false,
             copy_capture_zip: false,
+            artifact_upload: false,
             meeting_import: false,
             groups: std::collections::BTreeMap::new(),
             stop_when_call_ends: None,

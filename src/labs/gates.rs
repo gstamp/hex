@@ -89,6 +89,15 @@ pub fn copy_capture_zip() -> bool {
     COPY_CAPTURE_ZIP.load(Ordering::Acquire) && Feature::CopyCaptureZip.on_this_os()
 }
 
+/// A finished Annotate capture uploads as one zip to the configured artifact
+/// server, and its URL joins the message sent or pasted to an agent (read as
+/// each written capture is queued).
+#[cfg_attr(not(hex_capture), allow(dead_code))]
+pub fn artifact_upload() -> bool {
+    let _ = state();
+    ARTIFACT_UPLOAD.load(Ordering::Acquire) && Feature::ArtifactUpload.on_this_os()
+}
+
 /// A kept dictation recording may be copied from History and the menu bar or
 /// tray as a file on the clipboard (read as each Copy audio runs and each
 /// menu or tray opens). It needs Labs › Keep recordings, which owns every

@@ -115,7 +115,8 @@ impl Feature {
             Self::Screenshots
             | Self::AnnotateReplay
             | Self::GnomeAnnotate
-            | Self::CopyCaptureZip => Group::Annotate,
+            | Self::CopyCaptureZip
+            | Self::ArtifactUpload => Group::Annotate,
             Self::MouseShortcuts
             | Self::SecondDictationShortcut
             | Self::MoreDictationShortcuts

@@ -77,6 +77,7 @@ mod routing;
 mod screen_access;
 mod sink;
 mod timeline;
+mod upload;
 mod wav_file;
 mod words;
 
@@ -3268,6 +3269,9 @@ fn finish_captures(
                     missing_transcript = written.missing_transcript.as_deref(),
                     "capture finished"
                 );
+                // Upload before the handoff so the URL is in the first
+                // message, whether it is pasted, copied, or routed.
+                upload::upload_finished(&bundle);
                 let copy_error = if crate::capture_zip::copy_as_zip(&bundle) {
                     None
                 } else {

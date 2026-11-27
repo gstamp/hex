@@ -951,6 +951,14 @@ pub fn summary_markdown_with(
     } else if !bundle.transcript.text.trim().is_empty() {
         out.push_str(&format!("“{}”\n", bundle.transcript.text.trim()));
     }
+    // Hex's artifact upload leaves its URL here; one generator means every
+    // handoff that shows the summary — paste, send, routing — carries it.
+    let sidecar = bundle_dir.join("artifact-url.txt");
+    if let Ok(url) = std::fs::read_to_string(&sidecar)
+        && (url.starts_with("http://") || url.starts_with("https://"))
+    {
+        out.push_str(&format!("\nArtifact (full capture): {}\n", url.trim()));
+    }
     out
 }
 
@@ -2242,6 +2250,32 @@ mod tests {
         let summary_with_action =
             summary_markdown(&phone, std::path::Path::new("/recordings/phone"));
         assert!(summary_with_action.contains("- #3 (0:11) [swiped up] “And then I scroll up.”"));
+    }
+
+    #[test]
+    fn a_hex_artifact_url_joins_every_summary() {
+        let bundle: ScrawlBundle = serde_json::from_value(serde_json::json!({
+            "version": 1, "id": "t", "createdAtMs": 0, "durationMs": 1000,
+            "target": {"mode": "display", "displayId": 0,
+                "frame": {"x": 0.0, "y": 0.0, "width": 100.0, "height": 100.0, "scale": 1.0}},
+            "transcript": {"source": "test", "text": "", "segments": []},
+            "strokes": [], "marks": [], "events": [], "keyframes": [], "contactSheet": "c.png",
+            "audio": "audio.wav"
+        }))
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!("hex-artifact-summary-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!summary_markdown(&bundle, &dir).contains("Artifact (full capture)"));
+        std::fs::write(dir.join("artifact-url.txt"), "http://host/artifacts/x.zip").unwrap();
+        assert!(
+            summary_markdown(&bundle, &dir)
+                .contains("Artifact (full capture): http://host/artifacts/x.zip")
+        );
+        // A stray non-URL sidecar never leaks into a prompt.
+        std::fs::write(dir.join("artifact-url.txt"), "not a url").unwrap();
+        assert!(!summary_markdown(&bundle, &dir).contains("Artifact (full capture)"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

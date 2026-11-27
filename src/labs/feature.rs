@@ -74,6 +74,7 @@ pub enum Feature {
     PrintStart,
     VoicePrompt,
     CopyCaptureZip,
+    ArtifactUpload,
     ShellCompletions,
     YoloMode,
     CursorContext,
@@ -84,7 +85,7 @@ pub enum Feature {
 }
 
 impl Feature {
-    pub const ALL: [Self; 76] = [
+    pub const ALL: [Self; 77] = [
         Self::Meetings,
         Self::VoiceFilter,
         Self::Playground,
@@ -154,6 +155,7 @@ impl Feature {
         Self::PrintStart,
         Self::VoicePrompt,
         Self::CopyCaptureZip,
+        Self::ArtifactUpload,
         Self::ShellCompletions,
         Self::YoloMode,
         Self::CursorContext,

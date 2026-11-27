@@ -157,6 +157,9 @@ impl Feature {
             Self::CopyCaptureZip => {
                 "A finished Annotate capture copies as one zip file, without the video or audio."
             }
+            Self::ArtifactUpload => {
+                "A finished Annotate capture uploads as one zip to the configured artifact server. The URL is added to the message Hex sends or pastes, so an agent on another machine can fetch the whole capture. Set capture.artifact_server_url and, if the server needs one, capture.artifact_server_token."
+            }
             Self::AnnotateReplay => {
                 "Save the last 15 seconds of your screen with hex capture replay or capture.replay_hotkey; macOS shows the screen-recording dot the whole time it's on (macOS 27+)"
             }

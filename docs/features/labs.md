@@ -24,8 +24,9 @@ feedback and Run setup again. A card's title and line are
 window, and its OSes `labs::Feature::oses`.
 
 **On the web.** Every `Everyone` lab (not Dev ones, nor Screenshots, Annotate
-last 15 seconds, or Copy a capture as one file, which only builds with the capture
-build option have) has a page at `anoma.ly/hex/labs/<id>` (`dev.anoma.ly` for
+last 15 seconds, Copy a capture as one file, or Upload captures for a remote
+agent, which only builds with the capture build option have) has a page at
+`anoma.ly/hex/labs/<id>` (`dev.anoma.ly` for
 the dev site), listed newest first at `/hex/labs`, with a 1200 × 630 social
 card. The pages come from `site/src/labs.json`, which only the registry
 writes:
@@ -277,6 +278,15 @@ Feature             Pane  Toggle (settings.json, hex settings)   On: what it doe
 │                                        // a second copy); a_file_is_one_percent_encoded_uri_list_line (linux/paste.rs);
 │                                        // copy_capture_zip_is_its_own_switch_and_everywhere (labs.rs); not observed pasting the
 │                                        // zip into a real chat or agent app, and the Windows clipboard write is cross-compiled only
+├── Upload captures  no   labs.artifact_upload + capture.artifact_server_url + capture.artifact_server_token (macOS, Linux, Windows)
+│                                        a finished Annotate capture is zipped whole (video, audio, frames, manifest, summary)
+│                                        and PUT to `<url>/artifacts/hex-<bundle>-<n>.zip` before the message is built;
+│                                        a bearer token is sent when set. The returned URL is written into the bundle and
+│                                        appended to the message Hex sends or pastes, so a coding agent on another machine
+│                                        can fetch the whole capture. The local bundle stays the source of truth; a failed
+│                                        upload logs and leaves paste, send, and routing as they were
+│                                        // checks: capture_host/upload (zip of every file, flat safe IDs, URL injection);
+│                                        // not yet observed pasting an artifact URL into a real remote agent
 ├── Terminal paste  no    paste_with_shift             (Windows) paste with Ctrl+Shift+V (#477/#478; Linux keeps it in General);
 │                                         Java games (javaw/java, e.g. Minecraft) still get Ctrl+V (#1362)
 │                                         // check: terminal_paste_sends_plain_control_v_to_java_games (windows/paste.rs)

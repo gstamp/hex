@@ -187,6 +187,7 @@ impl Feature {
             Self::StopPhrase => settings.labs.stop_phrase,
             Self::HoldThroughKeys => settings.labs.hold_through_keys,
             Self::CopyCaptureZip => settings.labs.copy_capture_zip,
+            Self::ArtifactUpload => settings.labs.artifact_upload,
             Self::ShellCompletions => settings.labs.shell_completions,
             Self::YoloMode => settings.labs.yolo_mode,
             Self::CursorContext => settings.labs.cursor_context,
@@ -271,6 +272,7 @@ impl Feature {
             &mut labs.stop_phrase,
             &mut labs.hold_through_keys,
             &mut labs.copy_capture_zip,
+            &mut labs.artifact_upload,
             &mut labs.shell_completions,
             &mut labs.yolo_mode,
             &mut labs.cursor_context,
@@ -361,6 +363,7 @@ impl Feature {
             Self::StopPhrase => settings.labs.stop_phrase = on,
             Self::HoldThroughKeys => settings.labs.hold_through_keys = on,
             Self::CopyCaptureZip => settings.labs.copy_capture_zip = on,
+            Self::ArtifactUpload => settings.labs.artifact_upload = on,
             Self::ShellCompletions => settings.labs.shell_completions = on,
             Self::YoloMode => settings.labs.yolo_mode = on,
             Self::CursorContext => settings.labs.cursor_context = on,
@@ -506,6 +509,11 @@ static STOP_PHRASE: AtomicBool = AtomicBool::new(false);
 /// [`PRINT_START`]: a written capture copies as one zip file.
 static COPY_CAPTURE_ZIP: AtomicBool = AtomicBool::new(false);
 
+/// Labs › Upload captures' switch, set beside [`STATE`] like
+/// [`COPY_CAPTURE_ZIP`]: a written capture uploads as one zip to an artifact
+/// server, and the URL joins the message sent or pasted to an agent.
+static ARTIFACT_UPLOAD: AtomicBool = AtomicBool::new(false);
+
 /// Labs › Copy dictation audio's switch, set beside [`STATE`] like
 /// [`PRINT_START`]: History and the menu bar or tray put an entry's kept WAV
 /// on the clipboard as a file. The state word is full, so this lab has its
@@ -576,6 +584,7 @@ fn state() -> u64 {
                 VOICE_PROMPT.store(voice_prompt_enabled(&saved), Ordering::Release);
                 STOP_PHRASE.store(stop_phrase_enabled(&saved), Ordering::Release);
                 COPY_CAPTURE_ZIP.store(copy_capture_zip_enabled(&saved), Ordering::Release);
+                ARTIFACT_UPLOAD.store(artifact_upload_enabled(&saved), Ordering::Release);
                 COPY_DICTATION_AUDIO.store(copy_dictation_audio_enabled(&saved), Ordering::Release);
                 K_QUANT_MODELS.store(k_quant_models_enabled(&saved), Ordering::Release);
                 CALENDAR_MENU.store(calendar_menu_enabled(&saved), Ordering::Release);
@@ -641,6 +650,14 @@ fn copy_capture_zip_enabled(settings: &LabsSettings) -> bool {
     settings.copy_capture_zip
         && Feature::CopyCaptureZip.shipped()
         && Feature::CopyCaptureZip.managed().is_none()
+}
+
+/// Whether `settings` turn on Labs › Upload captures in this build, before
+/// its managed lock; the state word has no bit for it.
+fn artifact_upload_enabled(settings: &LabsSettings) -> bool {
+    settings.artifact_upload
+        && Feature::ArtifactUpload.shipped()
+        && Feature::ArtifactUpload.managed().is_none()
 }
 
 /// Whether `settings` turn on Labs › Smaller model files in this build,
@@ -771,6 +788,7 @@ pub(crate) fn apply(settings: &LabsSettings) {
     VOICE_PROMPT.store(voice_prompt_enabled(settings), Ordering::Release);
     STOP_PHRASE.store(stop_phrase_enabled(settings), Ordering::Release);
     COPY_CAPTURE_ZIP.store(copy_capture_zip_enabled(settings), Ordering::Release);
+    ARTIFACT_UPLOAD.store(artifact_upload_enabled(settings), Ordering::Release);
     COPY_DICTATION_AUDIO.store(copy_dictation_audio_enabled(settings), Ordering::Release);
     K_QUANT_MODELS.store(k_quant_models_enabled(settings), Ordering::Release);
     CALENDAR_MENU.store(calendar_menu_enabled(settings), Ordering::Release);

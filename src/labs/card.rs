@@ -78,6 +78,7 @@ impl Feature {
             Self::VoicePrompt => "Rewrite by voice",
             Self::CursorContext => "Rewrite reads nearby text",
             Self::CopyCaptureZip => "Copy a capture as one file",
+            Self::ArtifactUpload => "Upload captures for a remote agent",
             Self::ShellCompletions => "Tab completion for hex",
             Self::YoloMode => "YOLO mode",
             Self::CopyDictationAudio => "Copy dictation audio",
@@ -282,6 +283,9 @@ impl Feature {
             }
             Self::CopyCaptureZip => {
                 "A finished Annotate capture copies as one zip file, without the video or audio"
+            }
+            Self::ArtifactUpload => {
+                "A finished capture uploads as one zip; its URL joins the message sent to an agent"
             }
             Self::ShellCompletions => {
                 "Print a script for bash, zsh, fish, elvish, or PowerShell that completes hex commands, with hex completions <shell>"

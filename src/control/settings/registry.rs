@@ -548,6 +548,11 @@ pub(super) const KEYS: &[Key] = &[
         "Labs: a finished Annotate capture copies to the clipboard as one light zip file you can attach anywhere, without its video and audio (macOS, Linux, Windows)",
     ),
     key(
+        "labs.artifact_upload",
+        Kind::Bool,
+        "Labs: upload a finished Annotate capture as one zip to an artifact server and add its URL to the message sent or pasted to an agent (macOS, Linux, Windows)",
+    ),
+    key(
         "labs.gnome_clipboard_restore",
         Kind::Bool,
         "Labs: on Wayland desktops without data-control, such as GNOME, a paste restores the previous clipboard through XWayland while it is already running (Linux)",
@@ -895,6 +900,16 @@ pub(super) const CAPTURE_KEYS: &[Key] = &[
         "capture.show_overlays_in_recordings",
         Kind::Bool,
         "Let screen recordings, captures included, show Hex's capsules, ink, and HUD (for demos)",
+    ),
+    optional(
+        "capture.artifact_server_url",
+        Kind::Text,
+        "Artifact server that finished captures upload to as one zip; empty turns uploads off",
+    ),
+    optional(
+        "capture.artifact_server_token",
+        Kind::Text,
+        "Optional bearer token for the artifact server; never logged",
     ),
 ];
 #[cfg(not(hex_capture))]

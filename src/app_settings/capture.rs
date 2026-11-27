@@ -33,6 +33,11 @@ pub struct CaptureSettings {
     /// How the capsule offers where to send a finished capture, while Kit
     /// compares the directions.
     pub capsule_flow: CapsuleFlow,
+    /// Where a finished capture uploads as one zip for a remote coding agent.
+    /// Used only while Labs › Upload captures is on; empty turns it off.
+    pub artifact_server_url: Option<String>,
+    /// Optional bearer token sent with an artifact-server upload.
+    pub artifact_server_token: Option<String>,
 }
 
 /// The capsule's flow after a capture stops, one of five prototypes.
@@ -81,6 +86,8 @@ impl Default for CaptureSettings {
             routing: CaptureRouting::default(),
             show_overlays_in_recordings: false,
             capsule_flow: CapsuleFlow::default(),
+            artifact_server_url: Some("http://192.168.4.100:9999".into()),
+            artifact_server_token: None,
         }
     }
 }
