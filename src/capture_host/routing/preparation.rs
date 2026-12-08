@@ -100,7 +100,7 @@ impl Worker {
         if self
             .current
             .as_ref()
-            .is_some_and(|c| c.send.is_pending_rule())
+            .is_some_and(|c| c.send.is_pending_rule() || c.send.is_in_flight())
             && let Some(mut current) = self.current.take()
         {
             // The capsule now shows the new capture: the older send goes on.
@@ -127,6 +127,11 @@ impl Worker {
             app.as_deref(),
         );
         let site = rule.as_ref().map(site_of);
+        let pick_key = last_pick::key(
+            live.url.as_deref(),
+            live.terminal.as_deref(),
+            bundle_id.as_deref(),
+        );
         let early = look.router.run(|| {
             let evidence = smart::Evidence {
                 clues: ruled.clues.clone(),
@@ -165,6 +170,7 @@ impl Worker {
             Some(destination) => SendState::Scheduled {
                 destination,
                 clock: Clock::start(now),
+                saved: None,
             },
             None if !ruled.clues.is_empty() => SendState::ResolvingRule {
                 clock: Clock::start(now),
@@ -179,6 +185,7 @@ impl Worker {
             bundle_id,
             rule,
             rule_match: scope,
+            pick_key,
             candidates: live.candidates,
             answer: answered.answer,
             send,
@@ -193,6 +200,7 @@ impl Worker {
         let (updates, receiver) = mpsc::sync_channel(2);
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancel = cancelled.clone();
+        let wake = self.wake.clone();
         let spawn = thread::Builder::new()
             .name("capture-judge".into())
             .spawn(move || {
@@ -210,14 +218,10 @@ impl Worker {
                 }
                 look.router.run(|| {
                     let mut rules = rule_live(&look.router, &loaded, &live);
-                    // A partial final read cannot unmatch a rule already
-                    // established locally for this same capture.
                     if rules.clues.is_empty() {
                         rules.clues = ruled.clues;
                     }
                     let ruled = !rules.clues.is_empty();
-                    // A saved rule is explicit. Background suggestions cannot override it,
-                    // including a newly recognized spoken name.
                     let evidence = if ruled {
                         smart::Evidence {
                             clues: rules.clues,
@@ -229,17 +233,29 @@ impl Worker {
                             sessions_error: live.error.clone(),
                         }
                     } else {
-                        look::evidence_for(&loaded, &bundle, live.clone())
+                        let mut evidence = look::evidence_for(&loaded, &bundle, live.clone());
+                        let key = last_pick::key(
+                            live.url.as_deref(),
+                            live.terminal.as_deref(),
+                            loaded.target.bundle_id.as_deref(),
+                        );
+                        evidence.clues.extend(last_pick::clue(
+                            key.as_deref(),
+                            now_ms(),
+                            &evidence.candidates,
+                        ));
+                        evidence
                     };
                     let policy = if look.router.config().smart_routing {
                         smart::Policy::Weigh
                     } else {
                         smart::Policy::Ladder
                     };
-                    let judgement = smart::decide(&evidence, policy);
-                    // Jev is a hosted call with the capture's transcript and the desktop's
-                    // context: it runs only while `Auto-send with Jev` is on, whatever
-                    // flags an older settings file still holds.
+                    let mut judgement = smart::decide(&evidence, policy);
+                    super::session_name::hydrate_judgement_titles(
+                        &mut judgement,
+                        &evidence.candidates,
+                    );
                     let refine =
                         !ruled && look.router.config().jev_auto_send() && !jev::settled(&judgement);
                     let _ = updates.send(Update {
@@ -248,11 +264,12 @@ impl Worker {
                         evidence: evidence.clone(),
                         model: None,
                     });
+                    if let Some(wake) = &wake {
+                        let _ = wake.try_send(Job::Wake);
+                    }
                     if !refine || cancel.load(Ordering::Relaxed) {
                         return;
                     }
-                    // The deterministic answer is already usable. The model's whole
-                    // request (recent messages included) has a hard three-second budget.
                     let started = Instant::now();
                     let hooks = jev::Hooks {
                         deadline: Some(started + Duration::from_secs(3)),
@@ -275,18 +292,22 @@ impl Worker {
                     if cancel.load(Ordering::Relaxed) {
                         return;
                     }
-                    let judgement = policy::suggest(
+                    let mut judgement = policy::suggest(
                         policy::AutoSend::configured(),
                         judgement,
                         &mut record,
                         &live.candidates,
                     );
+                    super::session_name::hydrate_judgement_titles(&mut judgement, &live.candidates);
                     let _ = updates.send(Update {
                         live,
                         judgement,
                         evidence,
                         model: Some(record),
                     });
+                    if let Some(wake) = &wake {
+                        let _ = wake.try_send(Job::Wake);
+                    }
                 });
             });
         if spawn.is_ok() {
@@ -301,6 +322,7 @@ impl Worker {
     }
 
     pub(super) fn prepared(&mut self) {
+        self.drain_async_io();
         self.prepared_current();
         let current = self.current.take();
         let pending = self.pending.take();
@@ -310,7 +332,7 @@ impl Worker {
             self.pending = preparing;
             self.prepared_current();
             if let (Some(current), pending) = (self.current.take(), self.pending.take())
-                && current.send.is_pending_rule()
+                && (current.send.is_pending_rule() || current.send.is_in_flight())
             {
                 self.older.push((current, pending));
             }
@@ -357,6 +379,13 @@ impl Worker {
                 current.bundle_id.as_deref(),
                 current.app.as_deref(),
             );
+            if let Some(key) = last_pick::key(
+                update.live.url.as_deref(),
+                update.live.terminal.as_deref(),
+                current.bundle_id.as_deref(),
+            ) {
+                current.pick_key = Some(key);
+            }
             current.candidates = update.live.candidates;
             current.url = update.live.url;
             if let Some(rule) = live_rule {
@@ -365,17 +394,12 @@ impl Worker {
             if live_scope.is_some() {
                 current.rule_match = live_scope;
             }
-            // The capsule starts a rule's Undo ring when it first shows the
-            // rule, so a send whose rule was still being looked up holds from
-            // now: the ring and the send share one deadline.
             let shown = matches!(
                 current.answer,
                 RouteAnswer::Rule { .. } | RouteAnswer::ResolvingRule { .. }
             );
-            // A rule already sent may gain its recent list, but never another send.
             let undelivered = !current.send.has_delivery();
             let send = undelivered.then_some(answered.send).flatten();
-            // Once posted, an updated session list cannot change the destination shown.
             if undelivered {
                 current.answer = keep_rows(&current.answer, answered.answer);
             } else if let (
@@ -422,9 +446,9 @@ impl Worker {
     fn send_due(&mut self) {
         let now = Instant::now();
         if let Some(current) = &mut self.current
-            && let Some(destination) = current.send.take_due(now)
+            && let Some((destination, saved)) = current.send.take_due(now)
         {
-            self.send_current(destination, None, None);
+            self.send_current(destination, None, None, saved);
         }
     }
 

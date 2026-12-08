@@ -36,17 +36,17 @@ impl StreamFeed for transcribe_cpp::Stream<'_> {
 
     fn finalize(&mut self) -> Result<String, String> {
         transcribe_cpp::Stream::finalize(self).map_err(|error| error.to_string())?;
-        let text = self.text().full.trim().to_string();
+        let text = crate::transcription::cjk_spacing::tidy(self.text().full.trim());
         // A subtitle credit the model appended at the end (#1141).
         Ok(crate::transcription::subtitle_credits::strip(&text).map_or(text, |(kept, _)| kept))
     }
 
     fn partial(&self) -> Partial {
         let text = self.text();
-        Partial {
+        crate::transcription::cjk_spacing::tidy_partial(Partial {
             stable: text.committed.trim_start().to_string(),
             tentative: text.tentative,
-        }
+        })
     }
 
     fn text_start_ms(&self) -> Option<u64> {
@@ -156,6 +156,8 @@ pub(super) fn stream_trailing_silence(model: &Model) -> usize {
 /// sentence punctuation before it is trusted: Unified English's chunked
 /// decode drops the full stop or question mark its whole-clip run keeps often
 /// enough that the clip decides instead (issue 1933). Applies on every OS.
+/// Only a dictation showing live words opens such a stream: without them the
+/// stream's finalize is pure added latency before the whole clip runs.
 pub(super) fn stream_requires_closing_mark(model: &Model) -> bool {
     model.stream_requires_closing_mark()
 }
@@ -223,6 +225,18 @@ pub(super) const PARAKEET_OPENING_SLACK_SAMPLES: usize = 19_200;
 /// unusable: a phrase the stream dropped (#1101). Longer than the stop
 /// tone or key click the clip's 200 ms tail can carry.
 pub(super) const UNTRANSCRIBED_SPEECH_SAMPLES: usize = 4_800;
+/// Frames (300 ms) whose levels must all sit within [`STEADY_SPAN_DB`] of each
+/// other, below [`STEADY_NOISE_MAX_DB`], for the opening check to read them as
+/// steady room noise rather than speech (#3455). The noise floor sinks to
+/// digital silence before a capture's audio arrives and then rises only
+/// 0.06 dB a frame, so quiet hiss that starts after it reads as speech for
+/// seconds. White noise varies about 0.3 dB between 20 ms frames; speech,
+/// however quiet, rises and falls by syllable.
+const STEADY_FRAMES: usize = 15;
+const STEADY_SPAN_DB: f32 = 3.0;
+/// Steady sound louder than this still counts as speech: a held tone or
+/// vowel is not room noise.
+const STEADY_NOISE_MAX_DB: f32 = -40.0;
 
 /// A dictation stream that hears at most the head and tail of each pause.
 /// Parakeet's buffered stream can drop the first word after a pause longer
@@ -247,6 +261,12 @@ pub(super) struct PauseCap<'a, S> {
     sent: usize,
     /// Where each speech frame the stream heard ends, in its samples.
     speech_ends: Vec<usize>,
+    /// Whether each of `speech_ends` lies in a run of steady, quiet noise,
+    /// which the opening check does not count as speech.
+    steady: Vec<bool>,
+    /// The newest frames' levels, each with its index in `speech_ends` when
+    /// it was speech.
+    recent: VecDeque<(f32, Option<usize>)>,
     /// Quiet samples since the last frame above the noise floor.
     pause: usize,
     /// The newest pause samples past the head, released if speech resumes.
@@ -272,6 +292,8 @@ impl<'a, S: StreamFeed> PauseCap<'a, S> {
             frame: Vec::with_capacity(crate::transcription::pause_segmenter::FRAME_SAMPLES),
             sent: 0,
             speech_ends: Vec::new(),
+            steady: Vec::new(),
+            recent: VecDeque::with_capacity(STEADY_FRAMES),
             pause: 0,
             tail: VecDeque::with_capacity(PAUSE_TAIL_SAMPLES),
             dropped: 0,
@@ -297,6 +319,37 @@ impl<'a, S: StreamFeed> PauseCap<'a, S> {
     }
 
     fn frame(&mut self, out: &mut Vec<f32>) {
+        let level_db = crate::transcription::pause_segmenter::SpeechFrames::level_db(&self.frame);
+        let speech = self.cap_frame(out);
+        self.note_level(level_db, speech);
+    }
+
+    /// Records a frame's level, and marks the speech frames of a steady, quiet
+    /// run as noise for the opening check.
+    fn note_level(&mut self, level_db: f32, speech: Option<usize>) {
+        if self.recent.len() == STEADY_FRAMES {
+            self.recent.pop_front();
+        }
+        self.recent.push_back((level_db, speech));
+        if self.recent.len() < STEADY_FRAMES {
+            return;
+        }
+        let (low, high) = self
+            .recent
+            .iter()
+            .fold((f32::MAX, f32::MIN), |(low, high), &(level, _)| {
+                (low.min(level), high.max(level))
+            });
+        if high <= STEADY_NOISE_MAX_DB && high - low <= STEADY_SPAN_DB {
+            for index in self.recent.iter().filter_map(|&(_, index)| index) {
+                self.steady[index] = true;
+            }
+        }
+    }
+
+    /// Passes or holds back one frame, returning its index in `speech_ends`
+    /// when it was speech.
+    fn cap_frame(&mut self, out: &mut Vec<f32>) -> Option<usize> {
         // Only audio at the noise floor counts as pause. Speech a few dB over
         // steady noise misses the meeting detector's speech margin, and
         // cutting it truncated the transcript (#458).
@@ -308,18 +361,31 @@ impl<'a, S: StreamFeed> PauseCap<'a, S> {
             out.append(&mut self.frame);
             if level.speech {
                 self.speech_ends.push(self.sent + out.len());
+                self.steady.push(false);
+                return Some(self.speech_ends.len() - 1);
             }
-            return;
+            return None;
         }
         self.pause += self.frame.len();
         if self.pause <= PAUSE_HEAD_SAMPLES {
             out.append(&mut self.frame);
-            return;
+            return None;
         }
         self.tail.extend(self.frame.drain(..));
         let overflow = self.tail.len().saturating_sub(PAUSE_TAIL_SAMPLES);
         self.tail.drain(..overflow);
         self.dropped += overflow;
+        None
+    }
+
+    /// Speech frame ends the opening check counts: not Hex's own sounds at
+    /// the capture's head, and not steady, quiet room noise.
+    fn opening_speech_ends(&self) -> impl Iterator<Item = usize> + '_ {
+        self.speech_ends
+            .iter()
+            .zip(&self.steady)
+            .filter(|&(&end, &steady)| !steady && end > self.head_ignored)
+            .map(|(&end, _)| end)
     }
 }
 
@@ -389,12 +455,7 @@ impl<S: StreamFeed> StreamFeed for PauseCap<'_, S> {
             let covered = (start_ms as usize * 16).saturating_sub(self.opening_slack);
             let frame = crate::transcription::pause_segmenter::FRAME_SAMPLES;
             let (mut first, mut last, mut untranscribed) = (None, 0, 0);
-            for end in self
-                .speech_ends
-                .iter()
-                .copied()
-                .filter(|&end| end > self.head_ignored && end < covered)
-            {
+            for end in self.opening_speech_ends().filter(|&end| end < covered) {
                 first.get_or_insert(end);
                 last = end;
                 untranscribed += frame;
@@ -403,12 +464,7 @@ impl<S: StreamFeed> StreamFeed for PauseCap<'_, S> {
             let (mut early_first, mut early_count) = (None, 0);
             if buffered {
                 let old_edge = (start_ms as usize * 16).saturating_sub(UNTRANSCRIBED_SLACK_SAMPLES);
-                for end in self
-                    .speech_ends
-                    .iter()
-                    .copied()
-                    .filter(|&end| end > self.head_ignored && end < old_edge)
-                {
+                for end in self.opening_speech_ends().filter(|&end| end < old_edge) {
                     early_first.get_or_insert(end);
                     early_count += frame;
                 }
@@ -598,9 +654,10 @@ pub(super) fn drive_stream(
                 let _ = reply.send(Err(PREEMPTED.into()));
             }
             Command::Cancel { stream: s } if s == id => return StreamEnd::Cancelled,
-            Command::Cancel { .. } => {}
+            Command::Cancel { .. } | Command::CancelChunks { .. } => {}
             Command::Finish {
                 stream: Some(s),
+                pause_chunks: _,
                 clip,
                 offline,
                 job,
@@ -657,7 +714,7 @@ pub(super) fn drive_yielding(
             Command::Background { work, .. } => work(None),
             foreground @ Command::Foreground { .. } => deferred.push_back(foreground),
             Command::Cancel { stream: s } if s == id => return None,
-            Command::Cancel { .. } => {}
+            Command::Cancel { .. } | Command::CancelChunks { .. } => {}
             Command::FinishYielding { stream: s, reply } if s == id => {
                 let _ = reply.send(stream.finalize());
                 return None;

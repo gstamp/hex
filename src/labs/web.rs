@@ -20,20 +20,26 @@ impl Feature {
                     | Self::ArtifactUpload
                     | Self::AnnotateAgentTools
                     | Self::AnnotateAgentInstall
+                    | Self::AnnotateShortcutPastes
+                    | Self::AnnotateLastSession
+                    | Self::AnnotateRepeatSend
+                    | Self::AnnotateArrowSuggestions
+                    | Self::ScreenshotAutoClose
+                    | Self::UnifiedCapture
             )
     }
 
     /// The summary the website lists. A Labs card's `summary` names the keys
-    /// its own OS has (the special-keys lab's Windows build lists Caps Lock
+    /// its own OS has (the special-keys lab's Windows build lists Insert
     /// through Page Down), so a lab whose line depends on the OS is fixed to
     /// one line here, and `site/src/labs.json` is the same file on every OS.
     const fn web_summary(self) -> &'static str {
         match self {
             Self::StandaloneSpecialKeys => {
-                "Use a special key alone as a shortcut: Caps Lock, Insert, Home, End, Page Up, or Page Down on Windows, and Menu, Pause, or Scroll Lock on Linux"
+                "Use a special key alone as a shortcut: Insert, Home, End, Page Up, or Page Down on Windows, and Menu, Pause, or Scroll Lock on Linux"
             }
             Self::HoldThroughKeys => {
-                "If a shortcut is made only of Option, Command, Shift, Control, or Globe, with no letter or number key, pressing another key or clicking after the first second no longer ends the dictation; let go to finish"
+                "If a shortcut is made only of Option, Command, Shift, Control, or Globe, with no letter or number key, pressing another key or clicking after the first second no longer ends the dictation. Let go to finish."
             }
             Self::StopAnyCallRecording => {
                 "Also stop an offered or by-hand call recording 30 s after its call app leaves the microphone, even with Stop when the call ends off; on macOS a calendar reminder's recording stops the same way"
@@ -122,8 +128,9 @@ mod tests {
     fn the_website_leaves_out_developer_and_capture_build_labs() {
         assert!(Feature::YoloMode.on_the_web());
         for feature in [
-            Feature::Playground,
             Feature::VoiceFilter,
+            Feature::VoiceRemote,
+            Feature::MeetingRadar,
             Feature::Screenshots,
             Feature::AnnotateReplay,
             Feature::AnnotatePointerScreen,
@@ -131,6 +138,12 @@ mod tests {
             Feature::ArtifactUpload,
             Feature::AnnotateAgentTools,
             Feature::AnnotateAgentInstall,
+            Feature::AnnotateShortcutPastes,
+            Feature::AnnotateLastSession,
+            Feature::AnnotateRepeatSend,
+            Feature::AnnotateArrowSuggestions,
+            Feature::ScreenshotAutoClose,
+            Feature::UnifiedCapture,
         ] {
             assert!(!feature.on_the_web(), "{}", feature.name());
         }

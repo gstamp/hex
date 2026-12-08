@@ -1,12 +1,12 @@
-# Install The Linux Beta
+# Install Hex On Linux
 
-The Linux beta targets x86_64 and ARM64 (aarch64) Linux: i3/X11 and compatible wlroots-based Wayland
+Hex targets x86_64 and ARM64 (aarch64) Linux: i3/X11 and compatible wlroots-based Wayland
 compositors such as Hyprland or Sway. Audio uses ALSA, including PipeWire systems
 with ALSA compatibility. Inference uses Vulkan when available and can fall back
 to the CPU. A GPU that hangs or fails while transcribing is remembered for
 its current driver, and Auto transcribes on the CPU on it until the driver
 changes. An integrated GPU slow enough to miss streaming deadlines is timed
-against the CPU once, and Auto keeps whichever is faster. General › Advanced ›
+against the CPU once, and Auto keeps whichever is faster. General ›
 **Speech engine** picks Auto, GPU, or CPU
 (`hex settings set transcription_device cpu`). The window still needs a Vulkan driver, even with CPU
 inference; `vulkan-icd-loader` alone is not a driver. Install a driver for your GPU
@@ -24,8 +24,8 @@ Such a build is slower on newer CPUs, is not an official release, and never
 self-updates, because every official artifact targets x86-64-v3 and would not
 start on that processor.
 
-Linux opens the same window as macOS and Windows: Settings, Modes,
-and History. Meetings are macOS-only.
+Linux opens the same window as macOS and Windows: General, Output, History,
+Meetings, Annotate, and Labs.
 Paste on Wayland uses `wtype` where the compositor offers the virtual keyboard
 protocol (wlroots compositors, niri) and the desktop's RemoteDesktop portal
 elsewhere (KDE, GNOME). Shortcuts are general: the desktop's GlobalShortcuts portal when it has one, otherwise
@@ -183,7 +183,10 @@ login/logout lifecycle. Systemd restarts a crashed Hex (`Restart=on-failure`)
 without a window; after **Update**, the restarted Hex reopens the window.
 There is one Hex per user: a launch from another desktop session restarts the
 supervised unit in the new session, and refuses to take over an unsupervised
-one (quit it first).
+one (quit it first). An unsupervised Hex (no unit, as in a Flatpak) quits like
+`hex quit` when its running display connection breaks (logout, compositor
+exit), so the next session's launch starts it fresh; a display, GPU, or window
+that fails to open still leaves dictation running without the window.
 
 The socket is owner-only in Hex's data directory, with same-user peer
 credentials, versioned bounded frames, bounded queues, and I/O deadlines. It is
@@ -334,10 +337,9 @@ so a package from the dev channel learns of the next stable release only.
 
 ### AUR
 
-From the next release on, the AUR package `hex-bin` installs `/usr/bin/hex`,
-the desktop entry, and the systemd user unit `hex.service`, from the same
-release executable, for `x86_64` and `aarch64`. It is not on the AUR yet. With
-an AUR helper:
+The AUR package `hex-bin` installs `/usr/bin/hex`, the desktop entry, and the
+systemd user unit `hex.service` from the release executable for `x86_64` and
+`aarch64`. With an AUR helper:
 
 ```sh
 yay -S hex-bin
@@ -414,6 +416,16 @@ on the shortcut press without pre-roll. **While dictating** can mute the default
 output through `wpctl` (PipeWire) or `pactl` (PulseAudio), or pause playing
 MPRIS media players over D-Bus, once the hold passes 300 ms, so shortcut chords
 and short taps never do; Hex restores only what it changed.
+General's **Microphone** list and `hex devices` name the sound server's
+microphones when `pactl` can list them (PipeWire's PulseAudio server or
+PulseAudio), since the sound server holds the cards and ALSA's own devices for
+them would not open. Hex opens ALSA's default device and moves its own stream
+to the microphone you picked. Without `pactl`, the list names ALSA's devices.
+A microphone saved earlier under an ALSA name stays chosen and opens as before.
+While a picked microphone won't open (or Hex's stream can't be moved to it),
+System default records and Hex keeps trying the picked one every few seconds,
+warning once rather than on every try.
+
 Cancelling shortcut capture preserves the old binding unless the new binding
 has already been saved; listening resumes only if it was previously running.
 
@@ -442,7 +454,7 @@ only. Pick that microphone in General's **Microphone** list, or make it the
 system's default input (for example with `wpctl set-default`), so nothing
 opens the headset's microphone.
 
-General › Advanced's Bluetooth option (`avoid_bluetooth_microphone`, on by
+General › Dictation's Bluetooth option (`avoid_bluetooth_microphone`, on by
 default) helps only part of the way:
 
 - It applies only while the microphone is **System default** and the default
@@ -460,6 +472,18 @@ default) helps only part of the way:
   system default.
 
 To avoid the switch entirely, use the recommended setup above.
+
+With **Labs › AirPods direct microphone** on (`labs.airpods_direct_capture`,
+off by default), Hex captures wideband 16 kHz speech directly from paired Apple
+AirPods over Bluetooth L2CAP/DoAP without opening the hands-free `bluez_input.*`
+source, so stereo A2DP playback stays untouched while dictating. Between
+dictations the L2CAP channels stay armed with microphone streaming off, keeping
+AirPods stem media and noise-control gestures intact and capturing pre-press
+words from AirPods' hardware ring buffer on shortcut press. **System default**
+uses connected AirPods unless an external USB or FireWire microphone is the
+system default, and General › **Microphone** also lists `<Name> (AirPods Direct)`
+for explicit selection. Turning the lab off closes every socket and background
+worker immediately.
 
 ## Shortcuts
 
@@ -588,7 +612,8 @@ stop finishes. A shortcut press also finishes a recording a command started.
 In **Tap** mode, a **Cancel** shortcut (Escape by default) throws away the
 recording: nothing is pasted or saved, and dictations already transcribing
 still finish. On X11, Hex grabs that key only while a recording runs, so it
-works normally everywhere else. On Wayland a desktop shortcut would hold the
+works normally everywhere else; a modified Escape such as Ctrl+Escape grabs
+only that chord, so plain Escape still reaches the focused app. On Wayland a desktop shortcut would hold the
 key all the time, so Hex binds nothing; bind `hex dictation cancel` to a key in
 your desktop's keyboard shortcuts instead. `hex dictation cancel` works in any
 mode. In the Hold modes there is no cancel: every dictation finishes and pastes.
@@ -695,7 +720,9 @@ whenever a session starts, so reopening it per paste would pop up constantly.
     it in the desktop's settings.
   - With neither, the dictation fails with "Copied to the clipboard; press
     Ctrl+V to paste" and, with `wl-copy` installed, the transcript stays on the
-    clipboard.
+    clipboard. Where the compositor offers the virtual keyboard protocol but
+    the desktop has no RemoteDesktop portal, Settings and `hex status` warn
+    that `wtype` is missing instead of offering the portal's Allow.
 
   There is no silent XWayland, direct-typing, uinput, or privileged
   input-injection fallback; the only XWayland uses besides the HUD are the

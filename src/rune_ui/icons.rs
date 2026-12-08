@@ -26,12 +26,16 @@ pub(super) fn tile(p: super::Paint, icon: &'static Icon, size: f32) -> rune::El 
 
 macro_rules! line_icon {
     ($static:ident, $name:literal, [$($d:literal),+ $(,)?]) => {
+        line_icon!($static, $name, "1.75", [$($d),+]);
+    };
+    ($static:ident, $name:literal, $width:literal, [$($d:literal),+ $(,)?]) => {
         pub(super) static $static: Icon = Icon {
             name: $name,
             view: 24.0,
             body: concat!($(
                 "<path d=\"", $d,
-                "\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>"
+                "\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"", $width,
+                "\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>"
             ),+),
         };
     };
@@ -93,7 +97,6 @@ line_icon!(
         "M12 19v3",
     ]
 );
-#[cfg(target_os = "macos")]
 line_icon!(
     MIC_OFF,
     "hex-row-mic-off",
@@ -247,6 +250,16 @@ line_icon!(
         "M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z",
     ]
 );
+// [`SPARKLES`] at the theme's outline weight, 1 pt drawn at 16 pt, so it
+// sits beside `OUTLINE_COPY` in a detail's quiet actions.
+line_icon!(
+    SPARKLES_OUTLINE,
+    "hex-sparkles-outline",
+    "1.5",
+    [
+        "M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"
+    ]
+);
 line_icon!(
     SPEAKER,
     "hex-row-speaker",
@@ -290,6 +303,34 @@ line_icon!(
     [
         "m16 13 5.223 3.482a.5.5 0 0 0 .777-.416V7.87a.5.5 0 0 0-.752-.432L16 10.5",
         "M4 6h10a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2z",
+    ]
+);
+line_icon!(
+    ERASER,
+    "hex-row-eraser",
+    [
+        "M21 21H8a2 2 0 0 1-1.42-.587l-3.994-3.999a2 2 0 0 1 0-2.828l10-10a2 2 0 0 1 2.829 0l5.999 6a2 2 0 0 1 0 2.828L12.834 21",
+        "m5.082 11.09 8.828 8.828",
+    ]
+);
+line_icon!(
+    TAG,
+    "hex-row-tag",
+    [
+        "M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z",
+        "M7.5 7.5h.01",
+    ]
+);
+line_icon!(
+    LIST,
+    "hex-row-list",
+    [
+        "M3 5h.01",
+        "M3 12h.01",
+        "M3 19h.01",
+        "M8 5h13",
+        "M8 12h13",
+        "M8 19h13"
     ]
 );
 line_icon!(

@@ -195,6 +195,13 @@ pub fn transform_trust_file() -> Result<PathBuf> {
     Ok(support_dir()?.join("transform-trust.json"))
 }
 
+/// Bounded local confusion-pair counts for Labs › Learn from corrections,
+/// stored owner-only beside settings rather than inside `settings.json`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn correction_pairs_file() -> Result<PathBuf> {
+    Ok(support_dir()?.join("correction-pairs.json"))
+}
+
 pub fn personal_commands_workspace() -> Result<PathBuf> {
     user_config_dir()
 }
@@ -228,12 +235,22 @@ pub fn data_dir() -> Option<PathBuf> {
     dirs::data_dir()
 }
 
-/// The Desktop folder (Labs › Screenshots saves there by default):
-/// `dirs::desktop_dir`, else `Desktop` in the home folder.
-pub fn desktop_dir() -> PathBuf {
-    dirs::desktop_dir()
-        .or_else(|| home_dir().map(|home| home.join("Desktop")))
-        .unwrap_or_else(|| PathBuf::from("Desktop"))
+/// The Pictures folder: `dirs::picture_dir`, else `Pictures` in the home
+/// folder, and in a redirected Windows profile `Pictures` in that profile.
+pub fn pictures_dir() -> PathBuf {
+    #[cfg(windows)]
+    if let Some(profile) = redirected_profile() {
+        return profile.join("Pictures");
+    }
+    dirs::picture_dir()
+        .or_else(|| home_dir().map(|home| home.join("Pictures")))
+        .unwrap_or_else(|| PathBuf::from("Pictures"))
+}
+
+/// Where Labs › Screenshots saves by default: `<Pictures>/Hex`
+/// (`~/Pictures/Hex` on macOS).
+pub fn screenshots_dir() -> PathBuf {
+    pictures_dir().join("Hex")
 }
 
 /// The Windows profile `USERPROFILE` names, when it is not the signed-in
@@ -356,6 +373,19 @@ mod tests {
         assert_eq!(
             user_config_dir_in(home, true),
             home.join(".config").join("hex-test")
+        );
+    }
+
+    #[test]
+    fn default_screenshots_folder_lives_under_pictures_hex() {
+        let dir = screenshots_dir();
+        assert_eq!(dir, pictures_dir().join("Hex"));
+        assert_eq!(dir.file_name().and_then(|n| n.to_str()), Some("Hex"));
+        assert_ne!(
+            dir.file_name().and_then(|n| n.to_str()),
+            Some("Desktop"),
+            "{}",
+            dir.display()
         );
     }
 }

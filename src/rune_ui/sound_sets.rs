@@ -1,7 +1,8 @@
 //! Sounds: a sheet from General's Sounds row. The volume every sound plays
 //! at sits on top, and its left end turns the sounds off. Below it each set
 //! has its name, what it sounds like and a play button, and a check marks
-//! the chosen one; picking one is the setting, and plays it.
+//! the chosen one; picking one is the setting, and plays it. Rise and fall
+//! is listed only with Labs › Rise and fall sounds on.
 //!
 //! Any playback stops the one before it, and closing the sheet stops it.
 
@@ -10,12 +11,15 @@ use std::time::Duration;
 use rune::{El, Tx, col, el, row, text};
 use rune_kit::{ControlSize, IconButton, IconButtonVariant};
 
-use super::controls::{ButtonKind, METRICS, ModalWidth, Paint, button, modal_panel, modal_sheet};
+use super::controls::{
+    ButtonKind, METRICS, ModalWidth, Paint, button, modal_panel, modal_scroll_body, modal_sheet,
+};
 use super::lists::{inline_slider, list_row, source_list};
 use super::settings::sound_volume;
 use super::{Modal, Ui};
 use crate::desktop::i18n::tr;
 use crate::feedback::{self, Audition, SoundSet};
+use crate::labs::Feature;
 
 /// A set row's text inset, offset from the text rail so the check and
 /// the volume's label share the title's edge.
@@ -181,27 +185,36 @@ pub(super) fn modal(ui: &Ui, p: Paint) -> [El; 2] {
             SLIDER_WIDTH,
             set_volume,
         ));
-    let saved = ui.settings.sound_theme;
+    let rise_and_fall = Feature::RiseAndFallSounds.on(&ui.settings);
+    // The check marks the set that plays: Classic keys while a saved Rise
+    // and fall waits for its lab.
+    let saved = ui.settings.sound_theme.playing(rise_and_fall);
     let playing = ui.sound_sets.playing;
-    let sets =
-        source_list(col().key("sets").gap(2.0)).children(SoundSet::ALL.into_iter().map(|set| {
-            list_row(
-                p,
-                &set_key(set),
-                Some(check(p, set == saved)),
-                tr(set.name()),
-                vec![play_button(p, set, playing == Some(set))],
-                tr(set.character()),
-                set == saved,
-                move |ui: &mut Ui| choose(ui, set),
-            )
-        }));
+    let listed = SoundSet::ALL
+        .into_iter()
+        .filter(|set| set.available(rise_and_fall));
+    let sets = source_list(col().key("sets").gap(2.0)).children(listed.map(|set| {
+        list_row(
+            p,
+            &set_key(set),
+            Some(check(p, set == saved)),
+            tr(set.name()),
+            vec![play_button(p, set, playing == Some(set))],
+            tr(set.character()),
+            set == saved,
+            move |ui: &mut Ui| choose(ui, set),
+        )
+    }));
     let panel = modal_panel(
         p,
         "sound-sets",
         tr("Sounds"),
         ModalWidth::Narrow,
-        vec![volume_row, sets.mx(METRICS.row_px - ROW_BLEED)],
+        vec![modal_scroll_body(
+            p,
+            "sound-sets-body",
+            vec![volume_row, sets.mx(METRICS.row_px - ROW_BLEED)],
+        )],
         vec![
             button(
                 p,

@@ -20,6 +20,125 @@ use crate::dictation::{CHUNK_GAP_TOLERANCE, StreamingResampler};
 /// memory beyond the chunk being written. The file keeps its partial name when
 /// the capture stops: only the build that journals a capture may publish
 /// `audio.wav`, so a stopped capture waiting its turn never looks recoverable.
+fn samples_for(duration: Duration, rate: u32) -> usize {
+    (duration.as_nanos() * u128::from(rate) / 1_000_000_000) as usize
+}
+
+/// Native-rate microphone sidecar (`mic.wav`) written alongside 16 kHz `audio.wav` for
+/// Screenshots video clips so voice in MP4s stays crisp (48 kHz) instead of telephone-band 16 kHz.
+struct NativeMic {
+    path: PathBuf,
+    sample_rate: Option<u32>,
+    file: Option<WavFile>,
+    failed: bool,
+    limit: Duration,
+}
+
+impl NativeMic {
+    fn new(path: PathBuf, limit: Duration) -> Self {
+        Self {
+            path,
+            sample_rate: None,
+            file: None,
+            failed: false,
+            limit,
+        }
+    }
+
+    fn lead(t0: CaptureInstant, first: CaptureInstant, rate: u32) -> usize {
+        (first.duration_since(t0).as_millis() as u64 * u64::from(rate) / 1_000) as usize
+    }
+
+    fn push(&mut self, t0: CaptureInstant, first: CaptureInstant, samples: &[f32], rate: u32) {
+        if self.failed || samples.is_empty() || rate <= SAMPLE_RATE {
+            return;
+        }
+        match self.sample_rate {
+            None => {
+                self.sample_rate = Some(rate);
+                match WavFile::create_with_rate(&self.path, rate) {
+                    Ok(mut file) => {
+                        if file.write_silence(Self::lead(t0, first, rate)).is_err() {
+                            self.abort();
+                            return;
+                        }
+                        self.file = Some(file);
+                    }
+                    Err(_) => {
+                        self.abort();
+                        return;
+                    }
+                }
+            }
+            Some(prev) if prev != rate => {
+                // Sample rate changed mid-recording; drop the sidecar and let `audio.wav` take over.
+                self.abort();
+                return;
+            }
+            Some(_) => {}
+        }
+        let lead = Self::lead(t0, first, rate);
+        let limit = samples_for(self.limit, rate);
+        let Some(file) = self.file.as_mut() else {
+            return;
+        };
+        let since_first = file.written().saturating_sub(lead);
+        let keep = samples.len().min(limit.saturating_sub(since_first));
+        if keep > 0 && file.write(&samples[..keep]).is_err() {
+            self.abort();
+        }
+    }
+
+    fn pad_to(&mut self, t0: CaptureInstant, first: CaptureInstant, through: CaptureInstant) {
+        if self.failed {
+            return;
+        }
+        let Some(rate) = self.sample_rate else {
+            return;
+        };
+        let lead = Self::lead(t0, first, rate);
+        let end =
+            samples_for(through.duration_since(first), rate).min(samples_for(self.limit, rate));
+        let Some(file) = self.file.as_mut() else {
+            return;
+        };
+        let missing = end.saturating_sub(file.written().saturating_sub(lead));
+        if missing > 0 && file.write_silence(missing).is_err() {
+            self.abort();
+        }
+    }
+
+    fn finish(
+        mut self,
+        t0: CaptureInstant,
+        first: Option<CaptureInstant>,
+        through: CaptureInstant,
+    ) {
+        if self.failed {
+            return;
+        }
+        let (Some(first), Some(rate), Some(file)) = (first, self.sample_rate, self.file.take())
+        else {
+            return;
+        };
+        let keep = Self::lead(t0, first, rate)
+            + samples_for(through.duration_since(first), rate).min(samples_for(self.limit, rate));
+        if file.finish(keep).is_err() {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    fn abort(&mut self) {
+        self.failed = true;
+        self.file = None;
+        let _ = std::fs::remove_file(&self.path);
+    }
+
+    fn discard(mut self) {
+        self.abort();
+    }
+}
+
 pub(super) struct Timeline {
     t0: CaptureInstant,
     /// Where `audio.wav` starts on the clock, once audio arrived.
@@ -28,6 +147,8 @@ pub(super) struct Timeline {
     file: Option<WavFile>,
     /// Where the file grows while the capture records.
     partial: PathBuf,
+    /// Optional full-rate mic WAV for Screenshots clips (`mic.wav`).
+    native: Option<NativeMic>,
     /// Set by a write failure: the rest of the capture is one gap.
     failed: bool,
     resampler: Option<(u32, StreamingResampler)>,
@@ -36,11 +157,22 @@ pub(super) struct Timeline {
     limit: usize,
     /// Where audio past the limit started being dropped.
     truncated_at: Option<CaptureInstant>,
+    rolling: Option<super::words::rolling::Rolling>,
+    kept: usize,
 }
 
 impl Timeline {
     pub(super) fn new(t0: CaptureInstant, path: PathBuf) -> Self {
         Self::with_limit(t0, path, MAX_CAPTURE)
+    }
+
+    /// Like [`Self::new`], and also writes native-rate mic audio to `mic.wav`
+    /// beside `path` so video clips preserve full microphone fidelity.
+    pub(super) fn new_for_clip(t0: CaptureInstant, path: PathBuf) -> Self {
+        let mic_path = path.with_file_name("mic.wav");
+        let mut timeline = Self::with_limit(t0, path, MAX_CAPTURE);
+        timeline.native = Some(NativeMic::new(mic_path, MAX_CAPTURE));
+        timeline
     }
 
     pub(super) fn with_limit(t0: CaptureInstant, path: PathBuf, limit: Duration) -> Self {
@@ -49,12 +181,24 @@ impl Timeline {
             first: None,
             file: None,
             partial: path.with_file_name(PARTIAL_AUDIO),
+            native: None,
             failed: false,
             resampler: None,
             gaps: Vec::new(),
             limit: (limit.as_nanos() * u128::from(SAMPLE_RATE) / 1_000_000_000) as usize,
             truncated_at: None,
+            rolling: None,
+            kept: 0,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_rolling(&mut self, rolling: super::words::rolling::Rolling) {
+        self.rolling = Some(rolling);
+    }
+
+    pub(super) fn roll_words(&mut self, cancel: transcribe_cpp::CancelToken) {
+        self.rolling = super::words::rolling::Rolling::start(cancel);
     }
 
     pub(super) fn push(&mut self, samples: &[f32], sample_rate: u32, through: CaptureInstant) {
@@ -62,7 +206,10 @@ impl Timeline {
             return;
         }
         let from = through.sub_frames(samples.len(), sample_rate);
-        self.first.get_or_insert(from.max(self.t0));
+        let first = *self.first.get_or_insert(from.max(self.t0));
+        if let Some(native) = self.native.as_mut() {
+            native.push(self.t0, first, samples, sample_rate);
+        }
         if self
             .resampler
             .as_ref()
@@ -105,10 +252,38 @@ impl Timeline {
         // Padding stops at the limit; asking past it records the rest of the
         // capture as one gap in `finish`.
         self.pad_to(position(first, through).min(self.limit + 1), through);
+        if let Some(native) = self.native.as_mut() {
+            native.pad_to(self.t0, first, through);
+        }
     }
 
+    #[cfg(any(test, target_os = "macos"))]
     pub(super) fn finish(
+        self,
+        through: CaptureInstant,
+        closed: Option<CaptureSinkClosed>,
+    ) -> RecordedAudio {
+        self.finish_with_words(through, closed).0
+    }
+
+    pub(super) fn finish_with_words(
         mut self,
+        through: CaptureInstant,
+        closed: Option<CaptureSinkClosed>,
+    ) -> (
+        RecordedAudio,
+        Option<std::sync::Arc<dyn scrawl_capture::transcribe::Transcriber>>,
+    ) {
+        let audio = self.finish_audio(through, closed);
+        let words = self
+            .rolling
+            .take()
+            .and_then(|rolling| rolling.seal(self.kept));
+        (audio, words)
+    }
+
+    fn finish_audio(
+        &mut self,
         through: CaptureInstant,
         closed: Option<CaptureSinkClosed>,
     ) -> RecordedAudio {
@@ -126,6 +301,9 @@ impl Timeline {
                 start_ms: self.clock_ms(truncated_at),
                 end_ms: self.clock_ms(through),
             });
+        }
+        if let Some(native) = self.native.take() {
+            native.finish(self.t0, self.first, through);
         }
         let Some(first) = self.first else {
             return RecordedAudio::new(Vec::new(), SAMPLE_RATE, self.clock_ms(through), Vec::new());
@@ -151,11 +329,12 @@ impl Timeline {
                     Vec::new(),
                     SAMPLE_RATE,
                     self.clock_ms(first),
-                    self.gaps,
+                    std::mem::take(&mut self.gaps),
                 )
                 .stopping_audio_at(stopped);
             }
         };
+        self.kept = kept;
         let stopped_at = self.truncated_at.map(|at| self.clock_ms(at));
         // The file keeps its partial name. `audio.wav` may only appear once the
         // capture's build is journaled, so a stopped capture waiting its turn
@@ -165,14 +344,17 @@ impl Timeline {
             kept.saturating_sub(self.lead()),
             SAMPLE_RATE,
             self.clock_ms(first),
-            self.gaps,
+            std::mem::take(&mut self.gaps),
         )
         .stopping_audio_at(stopped_at)
     }
 
     /// Ends a capture that will not be written: closes the file and removes the
     /// partial audio, since nothing will give it its final name.
-    pub(super) fn discard(self) {
+    pub(super) fn discard(mut self) {
+        if let Some(native) = self.native.take() {
+            native.discard();
+        }
         let partial = self.partial.clone();
         drop(self);
         let _ = std::fs::remove_file(partial);
@@ -230,6 +412,8 @@ impl Timeline {
         };
         if let Err(error) = written {
             self.fail(through, error);
+        } else if let Some(rolling) = &mut self.rolling {
+            rolling.push(samples);
         }
     }
 
@@ -247,6 +431,8 @@ impl Timeline {
         };
         if let Err(error) = written {
             self.fail(through, error);
+        } else if let Some(rolling) = &mut self.rolling {
+            rolling.silence(samples);
         }
     }
 
@@ -262,6 +448,9 @@ impl Timeline {
         let mut file = WavFile::create(&self.partial)?;
         file.write_silence(lead)?;
         self.file = Some(file);
+        if let Some(rolling) = &mut self.rolling {
+            rolling.silence(lead);
+        }
         Ok(())
     }
 
@@ -282,6 +471,9 @@ impl Timeline {
             "the capture's audio could not be written; the rest is a gap"
         );
         self.failed = true;
+        if let Some(rolling) = &mut self.rolling {
+            rolling.abort();
+        }
         // The file stops at the last sample that reached it, which is where the
         // failed chunk would have started.
         let stopped = self

@@ -233,13 +233,17 @@ final class TypingLogger {
         let strip = layout.stripFrame
         let slots = layout.stripSlotFrames.map { TypingLogValue.rect($0) }
         let keys = layout.keys.map { key in
-            TypingLogValue.object([
+            var fields = [
                 TypingLogField("id", .string(keyID(key.kind))),
                 TypingLogField("label", .string(key.label)),
                 TypingLogField("row", .int(key.row)),
                 TypingLogField("frame", .rect(key.frame)),
                 TypingLogField("hitFrame", .rect(key.hitFrame)),
-            ])
+            ]
+            if let gap = key.gapHitFrame {
+                fields.append(TypingLogField("gapHitFrame", .rect(gap)))
+            }
+            return TypingLogValue.object(fields)
         }
         return [
             TypingLogField("letterWidth", .pt(layout.letterWidth)),
@@ -315,6 +319,23 @@ final class TypingLogger {
     /// A tap on the strip, the Hex key or its menu, an accent picker, or the trackpad.
     func ui(_ action: String, _ fields: [TypingLogField] = []) {
         emit("ui", [TypingLogField("action", .string(action))] + fields)
+    }
+
+    /// Subscribes `logger` to `typing_model` lifecycle events while recording, or clears the
+    /// observer when nil or skipped. Runs synchronously when already on the main thread so a
+    /// `memory_warning` event lands before an immediate `flush()`.
+    static func observeTypingModel(_ logger: TypingLogger?, on model: KeyboardNeuralLM) {
+        guard let logger, logger.isRecording else {
+            model.setLifecycleObserver(nil)
+            return
+        }
+        model.setLifecycleObserver { [weak logger] event in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { logger?.ui("typing_model", event.logFields) }
+            } else {
+                Task { @MainActor in logger?.ui("typing_model", event.logFields) }
+            }
+        }
     }
 
     /// The suggestions the strip shows. Written lazily: before the next touch goes down,

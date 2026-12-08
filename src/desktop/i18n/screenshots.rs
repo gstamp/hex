@@ -1,6 +1,7 @@
-//! Labs › Screenshots' recording strings, kept beside [`super::TRANSLATIONS`]
-//! and the French, Portuguese, Russian, and Hungarian tables so those stay
-//! under the source cap.
+//! Labs › Screenshots' recording strings and Labs › Auto-close screenshot
+//! cards' card, kept beside [`super::TRANSLATIONS`]
+//! and the French, Portuguese, Russian, Hungarian, and Turkish tables so
+//! those stay under the source cap.
 
 use std::collections::HashMap;
 
@@ -12,14 +13,16 @@ pub(super) enum Language {
     Portuguese,
     Russian,
     Hungarian,
+    Turkish,
 }
 
-/// A one-language table with these strings added.
-pub(super) fn merged(
-    table: &[(&'static str, &'static str)],
+/// Every `(english, translated)` entry for a one-language table plus all
+/// overflow sections, preserving duplicates so tests can catch them.
+pub(super) fn entries(
+    table: &'static [(&'static str, &'static str)],
     language: Language,
-) -> HashMap<&'static str, &'static str> {
-    let sections: &[&[(&'static str, &'static str)]] = match language {
+) -> impl Iterator<Item = (&'static str, &'static str)> {
+    let sections: &'static [&'static [(&'static str, &'static str)]] = match language {
         Language::French => &[
             FRENCH,
             super::agents::FRENCH,
@@ -28,14 +31,34 @@ pub(super) fn merged(
             super::style::FRENCH,
             super::hud_height::FRENCH,
             super::voice_isolation::FRENCH,
+            super::voice_remote::FRENCH,
+            super::cleanup::FRENCH,
             super::calls::FRENCH,
             super::transcript_edits::FRENCH,
             super::routing::FRENCH,
             super::meeting_audio_source::FRENCH,
+            super::meeting_menu_bar_timer::FRENCH,
+            super::dictation_menu::FRENCH,
             super::meeting_mute::FRENCH,
+            super::meeting_radar::FRENCH,
+            super::meeting_shortcut::FRENCH,
             super::middle_mouse::FRENCH,
+            super::shortcut_paste::FRENCH,
+            super::last_session::FRENCH,
+            super::speaker_names::FRENCH,
             super::model_switch::FRENCH,
             super::confirm_cancel::FRENCH,
+            super::chinese_output::FRENCH,
+            super::cohere_v2::FRENCH,
+            super::unified_capture::FRENCH,
+            super::classic_indicator::FRENCH,
+            super::meet_app::FRENCH,
+            super::bluetooth_warm::FRENCH,
+            super::airpods_direct::FRENCH,
+            super::airpods_stereo::FRENCH,
+            super::meeting_events::FRENCH,
+            super::rise_and_fall::FRENCH,
+            super::window_refresh::FRENCH,
         ],
         Language::Portuguese => &[
             PORTUGUESE,
@@ -45,14 +68,34 @@ pub(super) fn merged(
             super::style::PORTUGUESE,
             super::hud_height::PORTUGUESE,
             super::voice_isolation::PORTUGUESE,
+            super::voice_remote::PORTUGUESE,
+            super::cleanup::PORTUGUESE,
             super::calls::PORTUGUESE,
             super::transcript_edits::PORTUGUESE,
             super::routing::PORTUGUESE,
             super::meeting_audio_source::PORTUGUESE,
+            super::meeting_menu_bar_timer::PORTUGUESE,
+            super::dictation_menu::PORTUGUESE,
             super::meeting_mute::PORTUGUESE,
+            super::meeting_radar::PORTUGUESE,
+            super::meeting_shortcut::PORTUGUESE,
             super::middle_mouse::PORTUGUESE,
+            super::shortcut_paste::PORTUGUESE,
+            super::last_session::PORTUGUESE,
+            super::speaker_names::PORTUGUESE,
             super::model_switch::PORTUGUESE,
             super::confirm_cancel::PORTUGUESE,
+            super::chinese_output::PORTUGUESE,
+            super::cohere_v2::PORTUGUESE,
+            super::unified_capture::PORTUGUESE,
+            super::classic_indicator::PORTUGUESE,
+            super::meet_app::PORTUGUESE,
+            super::bluetooth_warm::PORTUGUESE,
+            super::airpods_direct::PORTUGUESE,
+            super::airpods_stereo::PORTUGUESE,
+            super::meeting_events::PORTUGUESE,
+            super::rise_and_fall::PORTUGUESE,
+            super::window_refresh::PORTUGUESE,
         ],
         Language::Russian => &[
             RUSSIAN,
@@ -62,14 +105,34 @@ pub(super) fn merged(
             super::style::RUSSIAN,
             super::hud_height::RUSSIAN,
             super::voice_isolation::RUSSIAN,
+            super::voice_remote::RUSSIAN,
+            super::cleanup::RUSSIAN,
             super::calls::RUSSIAN,
             super::transcript_edits::RUSSIAN,
             super::routing::RUSSIAN,
             super::meeting_audio_source::RUSSIAN,
+            super::meeting_menu_bar_timer::RUSSIAN,
+            super::dictation_menu::RUSSIAN,
             super::meeting_mute::RUSSIAN,
+            super::meeting_radar::RUSSIAN,
+            super::meeting_shortcut::RUSSIAN,
             super::middle_mouse::RUSSIAN,
+            super::shortcut_paste::RUSSIAN,
+            super::last_session::RUSSIAN,
+            super::speaker_names::RUSSIAN,
             super::model_switch::RUSSIAN,
             super::confirm_cancel::RUSSIAN,
+            super::chinese_output::RUSSIAN,
+            super::cohere_v2::RUSSIAN,
+            super::unified_capture::RUSSIAN,
+            super::classic_indicator::RUSSIAN,
+            super::meet_app::RUSSIAN,
+            super::bluetooth_warm::RUSSIAN,
+            super::airpods_direct::RUSSIAN,
+            super::airpods_stereo::RUSSIAN,
+            super::meeting_events::RUSSIAN,
+            super::rise_and_fall::RUSSIAN,
+            super::window_refresh::RUSSIAN,
         ],
         Language::Hungarian => &[
             HUNGARIAN,
@@ -79,14 +142,71 @@ pub(super) fn merged(
             super::style::HUNGARIAN,
             super::hud_height::HUNGARIAN,
             super::voice_isolation::HUNGARIAN,
+            super::voice_remote::HUNGARIAN,
+            super::cleanup::HUNGARIAN,
             super::calls::HUNGARIAN,
             super::transcript_edits::HUNGARIAN,
             super::routing::HUNGARIAN,
             super::meeting_audio_source::HUNGARIAN,
+            super::meeting_menu_bar_timer::HUNGARIAN,
+            super::dictation_menu::HUNGARIAN,
             super::meeting_mute::HUNGARIAN,
+            super::meeting_radar::HUNGARIAN,
+            super::meeting_shortcut::HUNGARIAN,
             super::middle_mouse::HUNGARIAN,
+            super::shortcut_paste::HUNGARIAN,
+            super::last_session::HUNGARIAN,
+            super::speaker_names::HUNGARIAN,
             super::model_switch::HUNGARIAN,
             super::confirm_cancel::HUNGARIAN,
+            super::chinese_output::HUNGARIAN,
+            super::cohere_v2::HUNGARIAN,
+            super::unified_capture::HUNGARIAN,
+            super::classic_indicator::HUNGARIAN,
+            super::meet_app::HUNGARIAN,
+            super::bluetooth_warm::HUNGARIAN,
+            super::airpods_direct::HUNGARIAN,
+            super::airpods_stereo::HUNGARIAN,
+            super::meeting_events::HUNGARIAN,
+            super::rise_and_fall::HUNGARIAN,
+            super::window_refresh::HUNGARIAN,
+        ],
+        Language::Turkish => &[
+            TURKISH,
+            super::agents::TURKISH,
+            super::signature::TURKISH,
+            super::clipboard_phrase::TURKISH,
+            super::style::TURKISH,
+            super::hud_height::TURKISH,
+            super::voice_isolation::TURKISH,
+            super::voice_remote::TURKISH,
+            super::cleanup::TURKISH,
+            super::calls::TURKISH,
+            super::transcript_edits::TURKISH,
+            super::routing::TURKISH,
+            super::meeting_audio_source::TURKISH,
+            super::meeting_menu_bar_timer::TURKISH,
+            super::dictation_menu::TURKISH,
+            super::meeting_mute::TURKISH,
+            super::meeting_radar::TURKISH,
+            super::meeting_shortcut::TURKISH,
+            super::middle_mouse::TURKISH,
+            super::shortcut_paste::TURKISH,
+            super::last_session::TURKISH,
+            super::speaker_names::TURKISH,
+            super::model_switch::TURKISH,
+            super::confirm_cancel::TURKISH,
+            super::chinese_output::TURKISH,
+            super::cohere_v2::TURKISH,
+            super::unified_capture::TURKISH,
+            super::classic_indicator::TURKISH,
+            super::meet_app::TURKISH,
+            super::bluetooth_warm::TURKISH,
+            super::airpods_direct::TURKISH,
+            super::airpods_stereo::TURKISH,
+            super::meeting_events::TURKISH,
+            super::rise_and_fall::TURKISH,
+            super::window_refresh::TURKISH,
         ],
     };
 
@@ -94,7 +214,14 @@ pub(super) fn merged(
         .iter()
         .chain(sections.iter().flat_map(|section| section.iter()))
         .copied()
-        .collect()
+}
+
+/// A one-language table with these strings added.
+pub(super) fn merged(
+    table: &'static [(&'static str, &'static str)],
+    language: Language,
+) -> HashMap<&'static str, &'static str> {
+    entries(table, language).collect()
 }
 
 /// Columns: Polish, Chinese (Simplified), Japanese, German, Spanish, Ukrainian.
@@ -121,6 +248,15 @@ pub(super) const TRANSLATIONS: &[(&str, [&str; 6])] = &[
     ("Display {}", ["Ekran {}", "显示器 {}", "ディスプレイ {}", "Display {}", "Pantalla {}", "Дисплей {}"]),
     ("Export size", ["Rozmiar eksportu", "导出尺寸", "書き出しサイズ", "Exportgröße", "Tamaño de exportación", "Розмір експорту"]),
     ("Pause", ["Wstrzymaj", "暂停", "一時停止", "Pause", "Pausar", "Пауза"]),
+    ("Open folder", ["Otwórz folder", "打开文件夹", "フォルダーを開く", "Ordner öffnen", "Abrir carpeta", "Відкрити теку"]),
+    ("Open in Preview", ["Otwórz w Podglądzie", "在“预览”中打开", "プレビューで開く", "In Vorschau öffnen", "Abrir en Vista Previa", "Відкрити в Оглядачі"]),
+    ("Open in default viewer", ["Otwórz w domyślnej przeglądarce", "在默认查看器中打开", "デフォルトのビューアで開く", "Im Standardprogramm öffnen", "Abrir en el visor predeterminado", "Відкрити в стандартному переглядачі"]),
+    ("Delete image", ["Usuń obraz", "删除图片", "画像を削除", "Bild löschen", "Eliminar imagen", "Видалити зображення"]),
+    ("Couldn't open", ["Nie udało się otworzyć", "无法打开", "開けませんでした", "Öffnen fehlgeschlagen", "No se pudo abrir", "Не вдалося відкрити"]),
+    ("No image on clipboard", ["Brak obrazu w schowku", "剪贴板中没有图片", "クリップボードに画像がありません", "Kein Bild in der Zwischenablage", "No hay ninguna imagen en el portapapeles", "У буфері обміну немає зображення"]),
+    ("Couldn't paste image", ["Nie udało się wkleić obrazu", "无法粘贴图片", "画像を貼り付けられませんでした", "Bild konnte nicht eingefügt werden", "No se pudo pegar la imagen", "Не вдалося вставити зображення"]),
+    ("Auto-close screenshot cards", ["Automatycznie zamykaj karty zrzutów ekranu", "自动关闭截图卡片", "スクリーンショットのカードを自動で閉じる", "Bildschirmfoto-Karten automatisch schließen", "Cerrar automáticamente las tarjetas de capturas", "Автоматично закривати картки знімків екрана"]),
+    ("Close each screenshot card in the corner by itself after five seconds, unless your pointer is on it", ["Zamyka każdą kartę zrzutu w rogu po pięciu sekundach, chyba że wskaźnik jest na niej", "角落里的每张截图卡片在五秒后自动关闭，除非指针停在上面", "隅のスクリーンショットのカードを、ポインタが乗っていなければ5秒後に自動で閉じます", "Schließt jede Bildschirmfoto-Karte in der Ecke nach fünf Sekunden von selbst, außer der Zeiger liegt darauf", "Cierra cada tarjeta de captura de la esquina a los cinco segundos, salvo que el puntero esté sobre ella", "Закриває кожну картку знімка в куті через п’ять секунд, якщо на ній немає вказівника"]),
 ];
 
 #[rustfmt::skip]
@@ -146,6 +282,15 @@ pub(super) const FRENCH: &[(&str, &str)] = &[
     ("Display {}", "Écran {}"),
     ("Export size", "Taille d’export"),
     ("Pause", "Pause"),
+    ("Open folder", "Ouvrir le dossier"),
+    ("Open in Preview", "Ouvrir dans Aperçu"),
+    ("Open in default viewer", "Ouvrir dans la visionneuse par défaut"),
+    ("Delete image", "Supprimer l’image"),
+    ("Couldn't open", "Ouverture impossible"),
+    ("No image on clipboard", "Aucune image dans le presse-papiers"),
+    ("Couldn't paste image", "Impossible de coller l’image"),
+    ("Auto-close screenshot cards", "Fermer automatiquement les vignettes de capture"),
+    ("Close each screenshot card in the corner by itself after five seconds, unless your pointer is on it", "Ferme chaque vignette de capture dans le coin au bout de cinq secondes, sauf si le pointeur est dessus"),
 ];
 
 #[rustfmt::skip]
@@ -171,6 +316,15 @@ pub(super) const PORTUGUESE: &[(&str, &str)] = &[
     ("Display {}", "Tela {}"),
     ("Export size", "Tamanho da exportação"),
     ("Pause", "Pausar"),
+    ("Open folder", "Abrir pasta"),
+    ("Open in Preview", "Abrir na Pré-Visualização"),
+    ("Open in default viewer", "Abrir no visualizador padrão"),
+    ("Delete image", "Excluir imagem"),
+    ("Couldn't open", "Não foi possível abrir"),
+    ("No image on clipboard", "Nenhuma imagem na área de transferência"),
+    ("Couldn't paste image", "Não foi possível colar a imagem"),
+    ("Auto-close screenshot cards", "Fechar cartões de captura automaticamente"),
+    ("Close each screenshot card in the corner by itself after five seconds, unless your pointer is on it", "Fecha cada cartão de captura no canto após cinco segundos, a menos que o ponteiro esteja sobre ele"),
 ];
 
 #[rustfmt::skip]
@@ -196,6 +350,15 @@ pub(super) const RUSSIAN: &[(&str, &str)] = &[
     ("Display {}", "Дисплей {}"),
     ("Export size", "Размер экспорта"),
     ("Pause", "Пауза"),
+    ("Open folder", "Открыть папку"),
+    ("Open in Preview", "Открыть в Просмотре"),
+    ("Open in default viewer", "Открыть в просмотрщике по умолчанию"),
+    ("Delete image", "Удалить изображение"),
+    ("Couldn't open", "Не удалось открыть"),
+    ("No image on clipboard", "В буфере обмена нет изображения"),
+    ("Couldn't paste image", "Не удалось вставить изображение"),
+    ("Auto-close screenshot cards", "Автоматически закрывать карточки снимков"),
+    ("Close each screenshot card in the corner by itself after five seconds, unless your pointer is on it", "Закрывает каждую карточку снимка в углу через пять секунд, если на ней нет указателя"),
 ];
 
 /// Hungarian, for the strings above.
@@ -222,4 +385,47 @@ pub(super) const HUNGARIAN: &[(&str, &str)] = &[
     ("Display {}", "Képernyő {}"),
     ("Export size", "Export mérete"),
     ("Pause", "Szünet"),
+    ("Open folder", "Mappa megnyitása"),
+    ("Open in Preview", "Megnyitás a Megtekintőben"),
+    ("Open in default viewer", "Megnyitás az alapértelmezett megjelenítőben"),
+    ("Delete image", "Kép törlése"),
+    ("Couldn't open", "Nem sikerült megnyitni"),
+    ("No image on clipboard", "Nincs kép a vágólapon"),
+    ("Couldn't paste image", "Nem sikerült beilleszteni a képet"),
+    ("Auto-close screenshot cards", "Képernyőkép-kártyák automatikus bezárása"),
+    ("Close each screenshot card in the corner by itself after five seconds, unless your pointer is on it", "Öt másodperc után bezárja a sarokban lévő képernyőkép-kártyákat, hacsak nincs rajtuk a mutató"),
+];
+
+#[rustfmt::skip]
+pub(super) const TURKISH: &[(&str, &str)] = &[
+    ("Scale Retina to 1x", "Retina'yı 1x'e ölçekle"),
+    ("Max resolution", "En yüksek çözünürlük"),
+    ("Frame rate", "Kare hızı"),
+    ("Quality", "Kalite"),
+    ("30 fps", "30 fps"),
+    ("60 fps", "60 fps"),
+    ("High", "Yüksek"),
+    ("Medium", "Orta"),
+    ("Low", "Düşük"),
+    ("1440p", "1440p"),
+    ("1080p", "1080p"),
+    ("720p", "720p"),
+    ("Full screen", "Tam ekran"),
+    ("No microphone", "Mikrofon yok"),
+    ("Computer audio", "Bilgisayar sesi"),
+    ("Options", "Seçenekler"),
+    ("Same as dictation", "Dikteyle aynı"),
+    ("Record computer audio", "Bilgisayar sesini kaydet"),
+    ("Display {}", "Ekran {}"),
+    ("Export size", "Dışa aktarma boyutu"),
+    ("Pause", "Duraklat"),
+    ("Open folder", "Klasörü aç"),
+    ("Open in Preview", "Önizleme'de aç"),
+    ("Open in default viewer", "Varsayılan görüntüleyicide aç"),
+    ("Delete image", "Görüntüyü sil"),
+    ("Couldn't open", "Açılamadı"),
+    ("No image on clipboard", "Panoda görüntü yok"),
+    ("Couldn't paste image", "Görüntü yapıştırılamadı"),
+    ("Auto-close screenshot cards", "Ekran görüntüsü kartlarını otomatik kapat"),
+    ("Close each screenshot card in the corner by itself after five seconds, unless your pointer is on it", "Köşedeki her ekran görüntüsü kartını, işaretçi üzerinde değilse beş saniye sonra kendiliğinden kapatır"),
 ];

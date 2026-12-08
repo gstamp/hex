@@ -1,6 +1,6 @@
 //! Calls: Meetings › Settings' Calls row and the sheet it opens. The row
-//! names the answer every call gets and stacks the icons of the apps and
-//! websites with their own; the sheet chooses that answer and lists every
+//! names the answer every call gets and how many apps and websites have
+//! their own; the sheet chooses that answer and lists every
 //! app and website Hex has seen a call in, plus any with a saved answer,
 //! newest first, each with its own menu.
 //!
@@ -11,7 +11,7 @@ use std::sync::mpsc::{Receiver, sync_channel};
 
 use super::controls::{
     ButtonKind, CardRow, METRICS, ModalWidth, Paint, button, card, icon_row, modal_panel,
-    modal_sheet, note, setting_row, toggle_row,
+    modal_scroll_body, modal_sheet, note, setting_row, toggle_row,
 };
 use super::{Menu, Modal, Pane, Ui, icons};
 use crate::app_settings::{MeetingPolicy, MeetingProviderChoice};
@@ -27,9 +27,6 @@ const ICON: f32 = 20.0;
 const ANSWER_MIN_WIDTH: f32 = 116.0;
 /// How dim an answer that follows the default reads.
 const FOLLOWING: f32 = 0.55;
-/// The Calls row's icons before the rest become "+N".
-const STACKED: usize = 4;
-const STACK_ICON: f32 = 18.0;
 /// Seconds between reads of the seen list while it shows.
 const RELOAD_EVERY: f64 = 5.0;
 
@@ -217,9 +214,9 @@ fn day_label(date: LocalDate, today: LocalDate) -> String {
     }
 }
 
-/// Meetings › Settings' Calls row: the default's name, the icons of the
-/// apps and websites that answer otherwise, and a chevron. Pressed
-/// anywhere, it opens the sheet.
+/// Meetings › Settings' Calls row: the default's name and a chevron, with
+/// the apps and websites that answer otherwise named in its description.
+/// Pressed anywhere, it opens the sheet.
 pub(super) fn settings_row(ui: &Ui, p: Paint) -> El {
     let meetings = &ui.settings.meetings;
     let default = tr(meetings.default_policy.label());
@@ -247,41 +244,14 @@ pub(super) fn settings_row(ui: &Ui, p: Paint) -> El {
             )
         ),
     };
-    let c = &p.k.c;
-    let ring = STACK_ICON + 3.0;
-    let stack = row()
-        .key("stack")
-        .center_y()
-        .a11y_hidden()
-        .children(own.iter().take(STACKED).enumerate().map(|(index, call)| {
-            el().key(format!("own{index}"))
-                .size(ring, ring)
-                .ml(if index == 0 { 0.0 } else { -6.0 })
-                .radius(ring / 2.0)
-                .fill(c.bg_base)
-                .center()
-                .child(row_icon(ui, p, call, STACK_ICON))
-        }))
-        .children((own.len() > STACKED).then(|| {
-            text(format!("+{}", own.len() - STACKED))
-                .key("more")
-                .font(p.k.ty.small)
-                .color(p.muted())
-                .ml(4.0)
-        }));
-    let control = row()
-        .key("calls-controls")
-        .gap(6.0)
-        .center_y()
-        .child(stack)
-        .child(super::controls::value_button(
-            p,
-            "calls-control",
-            tr("Calls"),
-            default,
-            &rune_theme_opencode::icons::CHEVRON_RIGHT,
-            open,
-        ));
+    let control = super::controls::value_button(
+        p,
+        "calls-control",
+        tr("Calls"),
+        default,
+        &rune_theme_opencode::icons::CHEVRON_RIGHT,
+        open,
+    );
     icon_row(
         p,
         "calls",
@@ -467,7 +437,11 @@ pub(super) fn modal(ui: &Ui, p: Paint) -> Vec<El> {
         "calls-sheet",
         tr("Calls"),
         ModalWidth::Medium,
-        vec![card(p, "default", default_rows(ui, p, &mut menus)), list],
+        vec![modal_scroll_body(
+            p,
+            "calls-body",
+            vec![card(p, "default", default_rows(ui, p, &mut menus)), list],
+        )],
         vec![
             button(
                 p,
@@ -500,5 +474,69 @@ mod tests {
         assert_eq!(label(20261115), "Sun");
         assert_eq!(label(20261114), "Nov 14");
         assert_eq!(label(20251231), "Dec 31, 2025");
+    }
+
+    #[test]
+    fn calls_modal_fits_and_scrolls_in_short_window() {
+        use crate::rune_ui::controls::MODAL;
+
+        let mut ui = crate::rune_ui::scenes::mac_fixture();
+        let seen: Vec<SeenCall> = (0..20)
+            .map(|i| SeenCall {
+                key: format!("meet-{i:02}.example.org"),
+                label: format!("Call room {i:02}"),
+                application: None,
+                last_seen_ms: 1_700_000_000_000 - i * 60_000,
+            })
+            .collect();
+        fixture(&mut ui, seen, 1_700_000_000_000, true);
+        let env = rune::Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let text =
+            rune::text::TextSystem::new(rune_theme_opencode::FONTS, rune_theme_opencode::FAMILIES);
+        let mut rt =
+            crate::rune_ui::offscreen::runtime(ui, crate::rune_ui::view, (980.0, 620.0), env, text);
+        rt.poll = Some(crate::rune_ui::poll);
+        rt.on_key = Some(crate::rune_ui::on_key);
+        rt.settle_all();
+        rt.frame(0.0);
+
+        let rect = |rt: &rune::Runtime<Ui>, key: &str| {
+            rt.presented(key)
+                .map(|(r, _)| r)
+                .or_else(|| {
+                    rt.elements()
+                        .into_iter()
+                        .find(|e| e.key.as_deref() == Some(key) || e.path.ends_with(key))
+                        .map(|e| e.rect)
+                })
+                .unwrap_or_else(|| panic!("no element {key}"))
+        };
+        let dialog = rect(&rt, "calls-sheet");
+        assert!(
+            dialog[1] >= MODAL.margin - 0.5 && dialog[1] + dialog[3] <= 620.0 - MODAL.margin + 0.5,
+            "Calls modal stays inside window margins: {dialog:?}"
+        );
+        let done = rect(&rt, "close-calls");
+        assert!(
+            done[1] + done[3] <= dialog[1] + dialog[3],
+            "Done stays inside dialog: {done:?} in {dialog:?}"
+        );
+        let vp = rect(&rt, "calls-body");
+        let mut last = rect(&rt, "call19");
+        for _ in 0..200 {
+            if last[1] >= vp[1] && last[1] + last[3] <= vp[1] + vp[3] {
+                break;
+            }
+            rt.wheel(vp[0] + vp[2] / 2.0, vp[1] + vp[3] / 2.0, -30.0);
+            rt.frame(1.0 / 60.0);
+            last = rect(&rt, "call19");
+        }
+        assert!(
+            last[1] >= vp[1] && last[1] + last[3] <= vp[1] + vp[3],
+            "scrolling reveals call19: {last:?} in {vp:?}"
+        );
     }
 }

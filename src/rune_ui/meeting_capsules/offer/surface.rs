@@ -71,6 +71,12 @@ impl Presentation {
         use stage::Layer;
         if !stage.presence(Layer::Offer).shows() && !stage.presence(Layer::Pending).shows() {
             self.departure = None;
+            // Windows keeps an offer-opened recording in its offer window while
+            // it records (see `panel.rs`), so only the drawn pill takes hits.
+            #[cfg(not(target_os = "windows"))]
+            {
+                self.inherited = false;
+            }
         }
     }
     pub(super) fn blocks_hover(&mut self, inside: bool) -> bool {
@@ -430,12 +436,15 @@ fn draw(p: Paint, dark: Paint, c: &Capsule, id: OfferId, candidate: &MeetingCand
         .w(w)
         .h(h)
         .radius(o.radius)
-        .fill(p.k.c.bg_base.mix(dark.k.c.bg_base, o.dark))
-        .border(p.hair, p.k.c.border_base.mix(dark.k.c.border_base, o.dark))
         .clip_rounded(o.radius)
         // The stage steps every frame; nothing here eases a second time.
         .motion(Spring::NONE)
         .child(veil);
+    let shell = glass::dress(shell, glass::lift_for(h), |shell| {
+        shell
+            .fill(p.k.c.bg_base.mix(dark.k.c.bg_base, o.dark))
+            .border(p.hair, p.k.c.border_base.mix(dark.k.c.border_base, o.dark))
+    });
     let shell = presence::anchored(c, shell);
     let radius = o.radius;
     // Regions are rectangles. Inscribe bands in the rounded body rather

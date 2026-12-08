@@ -1447,7 +1447,7 @@ pub fn demo_snapshot() -> DemoSnapshot {
 // ── macOS CoreAudio HAL Sink Client ─────────────────────────────────────────
 
 #[cfg(target_os = "macos")]
-mod macos_hal;
+pub(super) mod macos_hal;
 
 #[cfg(target_os = "linux")]
 mod pipewire_source;
@@ -1731,7 +1731,7 @@ mod tests {
     #[test]
     fn a_shipped_build_installs_only_a_valid_bundle_copy() {
         let bundle = PathBuf::from("/Applications/Hex.app/Contents/Library/HexMicrophone.driver");
-        let cache = PathBuf::from("/Users/kit/Library/Caches/hex-mic/HexMicrophone.driver");
+        let cache = PathBuf::from("/Users/example/Library/Caches/hex-mic/HexMicrophone.driver");
         let select = |candidates: Vec<(DriverLocation, PathBuf, DriverCandidate)>, shipped| {
             select_driver_candidate(candidates, shipped)
         };

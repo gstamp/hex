@@ -18,8 +18,8 @@ use serde::{Deserialize, Serialize};
 
 use super::generator::{self, GeneratedChapter, GenerationError};
 use super::{
-    MeetingManifest, TranscriptEntry, TranscriptReader, coalesce_transcript, display_title,
-    format_duration, read_manifest, write_manifest,
+    Labels, MeetingManifest, TranscriptEntry, TranscriptReader, coalesce_transcript, display_title,
+    format_duration, read_manifest, section_markdown, write_manifest,
 };
 
 /// How often the worker looks at the transcript; passes are far rarer.
@@ -60,11 +60,11 @@ const MAX_TITLE_CHARS: usize = 100;
 const INSTRUCTIONS: &str = "You split a meeting in progress into chapters by topic. Each \
 transcript line starts with [mm:ss] and a speaker: You is the person who recorded the meeting, \
 and Them is one or more other participants. Name what most of the new lines are about in two to \
-five words, judging them on their own, and say what they cover in one short sentence. Then say \
+five words, judging them on their own. State the topic directly in one short summary sentence; \
+never describe the transcript or use phrases like \"The new lines discuss\". Then say \
 whether they are still about the current chapter named after them. Small talk, tangents, and follow-up questions on the same subject stay in the \
-current chapter. Use only what the transcript says; never invent names, dates, or numbers. You \
-MUST name chapters and write their summaries in the language spoken in the transcript, even \
-though these instructions are in English; never translate them.";
+current chapter. Use only what the transcript says; never invent names, dates, or numbers. \
+Write the chapter title and summary in the same language as the transcript.";
 
 const REFINE_INSTRUCTIONS: &str = "You find where a finished meeting changed topic. Each \
 line starts with an L number, [mm:ss], and a speaker: You is the person who recorded the \
@@ -103,17 +103,6 @@ pub fn chapter_entries(
         .collect()
 }
 
-/// One chapter as Markdown for copying: its name, its line, and its turns.
-pub fn section_markdown(chapter: &Chapter, entries: &[TranscriptEntry], imported: bool) -> String {
-    let mut markdown = format!("## {}\n\n", chapter.title.trim());
-    if !chapter.summary.trim().is_empty() {
-        markdown.push_str(chapter.summary.trim());
-        markdown.push_str("\n\n");
-    }
-    markdown.push_str(&super::transcript_markdown_with(entries, imported));
-    markdown.trim_end().to_string()
-}
-
 /// Chapter `index` of meeting `id` as Markdown, from its current transcript
 /// (rolling while it records). For the menu bar's Copy Section.
 pub fn section_for_id(id: &str, index: usize) -> Result<String> {
@@ -126,7 +115,7 @@ pub fn section_for_id(id: &str, index: usize) -> Result<String> {
     Ok(section_markdown(
         chapter,
         &chapter_entries(&entries, &manifest.chapters, index),
-        manifest.imported,
+        manifest.labels(),
     ))
 }
 
@@ -411,7 +400,7 @@ pub(super) fn pass_window(
             format!(
                 "[{}] {}: {}",
                 format_duration(turn.start_ms),
-                turn.source.label(),
+                Labels::default().of(turn),
                 truncate_words(turn.text.trim(), max_chars)
             )
         })
@@ -706,7 +695,7 @@ fn sections(entries: &[TranscriptEntry], chapters: &[Chapter], max_chars: usize)
                         "L{} [{}] {}: {}",
                         index + 1,
                         format_duration(entry.start_ms),
-                        entry.source.label(),
+                        Labels::default().of(entry),
                         truncate_words(entry.text.trim(), REFINE_LINE_CHARS)
                     ),
                 })
@@ -796,7 +785,7 @@ pub(super) fn refine(
     mut proceed: impl FnMut() -> bool,
     mut generate: impl FnMut(&str, &str, Duration) -> Result<Vec<i64>, GenerationError>,
 ) -> Result<Refinement> {
-    let deadline = Instant::now() + timeout;
+    let mut budget = timeout;
     let mut refinement = Refinement {
         chapters: chapters.to_vec(),
         moved: 0,
@@ -809,14 +798,17 @@ pub(super) fn refine(
         if !proceed() {
             return Err(eyre!("the boundary pass stopped"));
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = budget;
         if remaining.is_zero() {
-            break;
+            return Err(eyre!("the boundary pass timed out before finishing"));
         }
         let prompt = refine_prompt(&section, chapters, terms);
         refinement.calls += 1;
         refinement.prompt_chars += prompt.len();
-        let about_next = match generate(REFINE_INSTRUCTIONS, &prompt, remaining) {
+        let started = Instant::now();
+        let result = generate(REFINE_INSTRUCTIONS, &prompt, remaining);
+        budget = budget.saturating_sub(started.elapsed());
+        let about_next = match result {
             Ok(lines) => lines,
             Err(error) => {
                 first_error.get_or_insert(error);
@@ -999,7 +991,7 @@ pub fn chapters_file(path: &Path) -> Result<String> {
     generator::available().map_err(|reason| eyre!("{reason}"))?;
     let text = std::fs::read_to_string(path)
         .wrap_err_with(|| format!("could not read {}", path.display()))?;
-    let entries = super::notes::entries_from_markdown(&text);
+    let entries = super::markdown::entries_from_markdown(&text);
     let end_ms = entries.iter().map(|entry| entry.end_ms).max().unwrap_or(0);
     // This process never loads settings, so read the saved list directly.
     let terms = crate::app_paths::support_dir()

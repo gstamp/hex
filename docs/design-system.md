@@ -17,7 +17,15 @@ language:
   overlays follow the OS.
 
 The window follows OpenCode Desktop's layout: a deep-background sidebar and a
-raised, rounded content panel. Hex keeps its own information, sections, and
+raised, rounded content panel. A pane's header reads the same in every pane:
+the title, then the pane's view switch beside it, then search, filters, and
+actions at the end. A feature that is off shows its setup screen without that
+header: the setup's own icon, heading, and line name the pane, and its one
+button turns the feature on. A pane that is one full-width list or grid (Labs,
+Annotate's annotations) searches from its header; a list + detail pane keeps
+its search over its list. Scroll bars rest hidden, whatever the system
+preference, and show while a body scrolls or the pointer is over it, so a
+pointer without a wheel still finds a thumb to drag. Hex keeps its own information, sections, and
 copy; the look comes from the kit.
 
 The dictation HUD ([`rune_hud.rs`](../src/rune_hud.rs)) is outside the
@@ -65,22 +73,25 @@ by a Rune overlay's compositor on every OS, hand-tuned in HUD Lab.
    in light and dark (see [Verification](#verification)).
 7. **Sizes come from `METRICS`, `MODAL`, and `CAPSULE`; a new number is a
    new token with a name.** Row heights are tokens (`min_h` + `center_y`),
-   never hand-typed vertical padding. Off-scale spacing literals, non-token
-   radii (`>= 3`), ad-hoc `TextStyle::new`, `.mono()`, and private
-   `PADDING`/`MODAL_WIDTH`/`STATS_WIDTH` constants in `src/rune_ui/` are
-   ratcheted by `scripts/code-shape.py` (`scripts/design-token-exceptions.txt`).
+   never hand-typed vertical padding. Avoid off-scale spacing literals,
+   non-token radii (`>= 3`), ad-hoc `TextStyle::new`, `.mono()`, and private
+   `PADDING`/`MODAL_WIDTH`/`STATS_WIDTH` constants in `src/rune_ui/`.
 
 ## Spatial scale (4 pt base)
 
 Base 4 pt. Allowed steps: **2** (title to its description, row to row), **4, 8,
 12, 16, 24, 32, 48**. 6, 10, and 14 exist only as derived concentric capsule
-values and inside kit controls. Two rails per side govern the window: card edge
-(16) and text/control rail (32). Modals reuse the same rails.
+values and inside kit controls. Two rails per side govern the window: the page's
+edge (16), where the pane title, the header's actions, section labels, cards,
+and fields sit, and the text rail (32), where a row's icon, text, and control
+sit inside its card. A modal keeps its title, labels, and footer on the text
+rail. A list + detail row's text sits 10 in from its fill, under the search
+field's icon (the kit field's own inset).
 
 | Token | Value | Use |
 |---|---:|---|
-| `METRICS.gutter` | 32 | Text rail: pane title, section labels, row text, modal titles and footers |
-| `METRICS.row_px` | 16 | Row inset inside cards; card edge = `gutter - row_px` (16) |
+| `METRICS.gutter` | 32 | Text rail: row icons, text, and controls inside cards; modal titles, labels, and footers |
+| `METRICS.row_px` / `edge()` | 16 / 16 | Row inset inside cards; the page's edge = `gutter - row_px`: pane title, header actions, section labels, cards, fields |
 | `METRICS.section_gap` | 24 | Between sections on a page |
 | `METRICS.label_gap` | 8 | Section label to its card |
 | `METRICS.header_h` | 52 | Pane header height |
@@ -88,7 +99,7 @@ values and inside kit controls. Two rails per side govern the window: card edge
 | `METRICS.row_h` | 48 | One-line setting row |
 | `METRICS.row_h_described` | 60 | Title + description setting row |
 | `METRICS.item_h` | 52 | Two-line list item in split panes |
-| `METRICS.icon` / `icon_lead` | 16 / 28 | Leading icon and icon column in settings rows and list rows |
+| `METRICS.icon` / `icon_lead` | 16 / 28 | Leading icon and icon column in settings rows and list rows; the icon sits on the title's line, 4 pt down so it reads level with the words, not centred between a title and its description; `lists::lead_mark` puts a badge, app icon, or dot on the same line |
 | `METRICS.list_w` / `split_gap` | 320 / 12 | List + detail fixed list width and split gap |
 | `METRICS.detail_pad` | 24 | Detail card padding on all sides |
 | `METRICS.fact_label_w` | 120 | Fact label column width |
@@ -100,7 +111,7 @@ values and inside kit controls. Two rails per side govern the window: card edge
 | `CAPSULE.row_px` / `text_rail()` | 10 / 16 | Text rail matches `METRICS.row_px` (icon spine 24, label rail 40) |
 | `CAPSULE.{header_h, row_h, row_gap}` | 36 / 44 / 2 | Recording and ready panel vertical rhythm |
 | `CAPSULE.{island_h, banner_h, close, panel_w}` | 40 / 44 / 28 / 252 | Island, banner, ✕ hit box, and panel width |
-| `overlay_dock::GAP` | 8 | Between floating surfaces sharing a screen edge (meeting capsules, Annotate, the HUD; [capture.md](features/capture.md#overlay-dock)) |
+| `overlay_dock::GAP` | 8 | Between floating surfaces sharing a screen edge (meeting capsules, Annotate, the HUD) |
 
 ## Concentric radius system
 
@@ -123,7 +134,7 @@ the inner shape is free and takes its component's own token.
 
 ## Typography by role
 
-Five sizes: 18 (display), 14, 13, 12, 11. Never place two styles of the same
+Six sizes: 22 (headline), 18 (display), 14, 13, 12, 11. Never place two styles of the same
 size beside each other to make hierarchy; step size (13 over 12) or colour.
 Use `p.tabular(...)` (`'tnum' 1`) on any number that changes in place or
 stacks in a column; reserve `ty.mono` for code, paths, and commands only.
@@ -131,7 +142,8 @@ stacks in a column; reserve `ty.mono` for code, paths, and commands only.
 | Role | Helper / Token | Colour |
 |---|---|---|
 | Pane title, modal title, kind detail title | `p.title()` (`ty.body_medium`, 14/500/21) | `text_base` |
-| User-content detail title (meeting name), stat number | `p.display()` (`DISPLAY`, 18/600/24; `p.tabular` for stats) | `text_base` |
+| Document title leading its own full-width column (meeting name) | `ld::card_heading` (`HEADLINE`, 22/600/28, tracking −0.3) | `text_base` |
+| User-content detail title, stat number | `p.display()` (`DISPLAY`, 18/600/24; `p.tabular` for stats) | `text_base` |
 | Document body: transcript, summary | `p.k.ty.body` (14/400/21) | `text_base` |
 | Section label above a card, row value | `p.label()` (`ty.ui_medium` lh 16) | `text_muted` / `text_base` |
 | Heading inside a detail, list title, capsule title/primary row, button | `p.strong()` (`ty.ui_medium`, 13/530/20) | `text_base` |
@@ -168,24 +180,26 @@ These live in [`rune_ui/controls.rs`](../src/rune_ui/controls.rs) and
 
 | Job | Piece |
 |---|---|
-| Settings page (the gutter and the rhythm between sections) | `page` (cards hang `row_px` past the gutter so row text sits on the title's edge) or `bare_page` (free-standing content on the gutter); their numbers are `METRICS`, the one set of layout tokens |
-| Settings card, titled card, a card whose label line carries a control | `card`, `section`, `section_with` (Advanced, a status, an add button) |
-| Settings row (title, description, control) | `setting_row`, `described_row`, `link_row` (a one-line link under the title, at the plain row height), `toggle_row`; a row that toggles shows `row_switch`; any other row pressed as a whole: `pressable_row` |
-| A few exclusive choices / a dropdown | `segmented`, `select` |
+| Settings page (the gutter and the rhythm between sections) | `page` (labels and cards on the page's edge, under the title; row text `row_px` inside) or `bare_page` (free-standing content on the page's edge); their numbers are `METRICS`, the one set of layout tokens |
+| Settings card, titled card, a card whose label line carries a control | `card`, `section`, `section_with` (a status, an add button; `modal_section_with` in a modal, on its text rail). Every setting shows under a titled section: no pane folds settings behind an Advanced link |
+| Settings row (title, description, control) | `setting_row`, `described_row`, `link_row` (a one-line link under the title, at the plain row height), `toggle_row`; a row that toggles shows `row_switch`; any other row pressed as a whole: `pressable_row`; a row led by something other than a line icon (a step's number in `lists::step_badge`, an app's icon, a status dot) wraps it in `lists::lead_mark`, so its title starts where an icon row's does; a how-to's numbered steps are `step_row` |
+| A few exclusive choices / a dropdown | `segmented`, `select` (the value and a chevron, no field, in rows and modals alike) |
 | A value whose choices open in a sheet, not a menu | `sheet_button` (the value and a trailing chevron) |
-| Main, other, and destructive actions | `button(…, ButtonKind::{Primary, Secondary, Danger}, …)`; inside a row: `small_button`; icon only (with an accessible label): `icon_button` |
+| Main, other, and destructive actions | `button(…, ButtonKind::{Primary, Secondary, Danger}, …)` in a pane header, a modal footer, or free-standing; inside a row: `lists::row_button` (24 pt, `ROW_CONTROL_H`, as tall as a row's select or value, so an action never stands taller than the choice beside it; `small_button` is its Secondary); icon only (with an accessible label): `icon_button` |
 | Modal shell, scrim, and transition | `modal_panel` (`ModalWidth`, title on the text rail, footer on the control rail) inside `modal_sheet` (`modal_transition` scale 0.96 + fade, `modal_scrim_transition`) |
 | Capsule destructive confirmation | `capsule_confirm` (no icon, title + detail on the 16 pt rail, Keep / Danger buttons at inset 8, hugs content) |
 | Shortcut keycaps | `keycaps` (Small keys in a recessed tray as tall as a recorder); one live key that sinks when pressed: `keycap` inside `key_tray`; the recorder is `settings::hotkey_control` |
 | Status (never clickable) | `tone_tag`; a live or recorded state: `status_dot` |
 | Short message under a control | `note` |
+| Wrapped text | Rune's pretty wrapping is on for every window (`rune::text::set_pretty_wrap`, set in `rune_ui::build` and `offscreen::runtime`), so no paragraph ends on a lone short word. Text cut with `max_lines` wraps greedily, so show a description whole where it fits; text that grows while it's read opts out with `wrap_greedy` |
 | Text entry saved when typing pauses | `text_field` |
 | Keyboard highlight in a search popover | `Highlight` |
-| List + detail (Commands, Meetings, History) | `list_detail`: `list_column` (search over the rows, on the title's edge, no divider) and `item` rows (no hover fill, time on the right, a hover action in its place via `row_action`), grouped by `group`; the selected item in `body`'s raised card with `card_header`, `card_title`, `meta_text`, `ghost_icon` actions, `card_scroll`, and `facts`; `empty_state` for nothing to show |
+| List + detail (Commands, Meetings, History) | `list_detail`: `list_column` (search over the rows, starting under the title, no divider; group labels and row text start under the search icon) and `item` rows (no hover fill, time on the right, a hover action in its place via `row_action`; `row_end` keeps the actions' width so a long title trims before them rather than running under them), grouped by `group`; the selected item in `body`'s raised card with `card_header`, `card_title`, `meta_text`, `ghost_icon` actions (muted glyphs, the look of `quiet_action`; the last glyph ends on the control rail), `card_scroll`, and `facts`; `empty_state` for nothing to show |
 | List + detail (Activity) | `split` with `list_row`, `group_label`, `detail_header`, `detail_title`, `section_label`, `fact` |
 | Keyboard-selectable list (sidebar, list + detail, picker languages) | `source_list` around rows made with `list_row` or `source_item` |
 | Nothing to show, errors | `message`, `placeholder`, `error_panel` |
 | A permission's Allow / Allowed control | `permission_control`, `allowed` |
+| A feature's setup screen, shown until it is on (Meetings, Annotate) | `lists::setup_header` (icon badge, heading, one line), one `card` of the things worth deciding first, and the one Primary button that turns it on, in a `METRICS.setup_w` column centred in the pane, with no pane header above it |
 | Slider | `slider` |
 
 Pane-specific pieces stay in their pane module: the listener card and model
@@ -210,8 +224,8 @@ missing capability omits the row instead of imitating it.
 - Keep one direct line per control. Don't add intro paragraphs above cards,
   repeat field labels per row, put state words next to switches, or warn
   "cannot be undone" beside a two-step confirmation.
-- Every translated string (`tr`, `tr_fill`, `tr_named`) needs all five
-  languages in [`desktop/i18n.rs`](../src/desktop/i18n.rs);
+- Every translated string (`tr`, `tr_fill`, `tr_named`) needs every
+  language in [`desktop/i18n.rs`](../src/desktop/i18n.rs);
   `every_translated_string_has_every_language` scans each UI source.
   Developer-only panes (Activity, HUD Lab) stay English.
 - Exception: native macOS menus (`macos_rune/status_item.rs` and the app menu in
@@ -221,7 +235,7 @@ missing capability omits the row instead of imitating it.
 ## Verification
 
 ```sh
-# Headless renders of named fixture scenes (`SCENES` in src/rune_ui.rs):
+# Headless renders of named fixture scenes (`SCENES` in src/rune_ui/scenes.rs):
 cargo run -- app -- --list-scenes
 cargo run -- app -- --snap /tmp/hex-modes.png --scene modes
 cargo run -- app -- --snap /tmp/hex-modes-light.png --scene modes --theme light

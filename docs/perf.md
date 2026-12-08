@@ -1,5 +1,8 @@
 # Performance benchmarks
 
+For CPU-only capture-picker probes and the native overlay open-path audit,
+see [`perf/overlays.md`](../perf/overlays.md).
+
 Hex is benchmarked with [strobe](https://github.com/anomalyco/strobe) as a native
 app. strobe builds two variants (for example `origin/dev` and your checkout),
 launches each in a fresh private home, and compares them in alternating runs.
@@ -115,8 +118,13 @@ The copy loads no model, except in the listening and dictation cases below.
 | `perf/idle.bench.ts` | `window-closed` | `cpu.work` | 8 s at rest, tray only (`app --hidden`) | runs |
 | `perf/idle.bench.ts` | `window-closed-memory` | `memory.app.private` | The same tray's private memory and dedicated GPU memory (`gpu.vram`) | runs |
 | `perf/launch.bench.ts` | `cold-launch` | `launch.ready` | Process start to the first painted window | waits for an unlock |
+| `perf/launch.bench.ts` | `first-frame` | `launch.ready` | Process start to `window draws` in the log (no Screen Recording grant needed) | waits for an unlock |
 | `perf/launch.bench.ts` | `hidden-launch` | `launch.ready` | Process start to `local API started`, tray only | runs |
 | `perf/listening.bench.ts` | `listening-at-rest` | `cpu.work` | 8 s listening at rest, microphone released and open | runs |
+| `perf/dictation.bench.ts` | `listening` | `cpu.wakes` | 8 s between dictations with model warm and microphone released | runs |
+| `perf/dictation.bench.ts` | `start` | `phase.start` | Start command to first recorded chunk (Windows and Linux) | runs |
+| `perf/dictation.bench.ts` | `dictation` | `phase.finish` | Stop command through release tail, finish, processing, and History | runs |
+| `perf/dictation.bench.ts` | `browser` | `phase.finish` | Release to text with a browser in front (Windows and X11 Linux) | waits for an unlock |
 | `perf/dictation.bench.ts` | `recording` | `cpu.wakes` | 6 s of one dictation recording a fixture, microphone open and released | runs |
 | `perf/interaction.bench.ts` | `switch-panes` | `ui.cpu` | General → History → Output → General, each click until the next pane's content is in the accessibility tree | waits for an unlock |
 | `perf/interaction.bench.ts` | `history-scroll` | `ui.cpu` | History's list scrolled down 6,000 points and back at 3,000 points a second | waits for an unlock |
@@ -145,7 +153,7 @@ strobe query <rec> threads
 `hex-listening-warm` (microphone open, the default). The copy installs its
 keyboard hook and loads the default English model, which
 `perf/seeds/listening.ts` copies from this machine's own Hex install into
-`perf/seeds/.generated`. strobe shares a seed file this large (64 MB and up)
+`perf/seeds/.generated` (gitignored). strobe shares a seed file this large (64 MB and up)
 read only between launches instead of copying it into each private home. The warm profile opens the machine's real microphone; neither records.
 
 Setup waits until the copy's event log shows `session_started`, which
@@ -185,6 +193,18 @@ Only bench builds that have `HEX_AUDIO_FIXTURE`. An older build ignores it
 and opens the real microphone; setup then refuses the block, but only
 after the microphone was open.
 
+### Release-tail latency budget
+
+`scripts/check release_tail_latency_budget` runs a deterministic capture
+benchmark over five synthetic utterances ending 180–300 ms before key-up.
+It measures microphone time until `DictationCapture::release_tail` settles,
+including frame alignment, and requires at least 120 ms saved versus the
+fixed 200 ms tail. It opens no audio device and loads no model. Companion
+tests cover resampling, low-SNR endings, resumed speech, and stream bounds.
+This isolates the tail's latency; it does not measure decoding or paste.
+For synthetic vocabulary recall and false-replacement gates, see
+[`tests/fixtures/vocabulary/README.md`](../tests/fixtures/vocabulary/README.md).
+
 ## Interaction cases
 
 `perf/interaction.bench.ts` uses the Settings window the way a person does.
@@ -198,13 +218,17 @@ build answers the same way for a screen reader.
   `AutomationId`s: `nav-history`, `history-search`, `transcription-control`.
   A key path (`model0/choose-model`) names a key inside a keyed ancestor.
   `role=<role>` and `text=<name>` also work. Keep the keys these cases use
-  stable; `docs/features/accessibility.md` lists them.
+  stable; the settings window's are `nav-general`, `nav-history`, `nav-output`,
+  `basics`, `output-content`, `history-list`, `history-scroll`,
+  `history-search`, `transcription-control`, `transcription-picker`,
+  `more-models`, `all-view`, `picker-back`, `compare-view`, and
+  `close-picker`.
 - Each click waits (`until`) for a key that only the next view has, so a run
   ends when the change is in the tree, not after a fixed wait.
 - `interaction.*` counts an input only when the accessibility tree changed
   within a second of it, so the change shows to strobe as well as on screen.
 - The home holds a full History: 10,000 dictations, Hex's cap, from
-  `perf/seeds/history.ts` (written once into `perf/seeds/.generated/history`).
+  `perf/seeds/history.ts` (written once into gitignored `perf/seeds/.generated/history`).
   The list shows the newest 200, as search results do.
 - Choosing a model is not a case: it downloads or loads a model, which costs
   the network and the model, not the window. `model-picker` measures the

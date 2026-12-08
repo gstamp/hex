@@ -5,6 +5,21 @@
 use super::running;
 use super::{ControlReply, Output, print};
 
+/// Only an absent discovery permits a launch. An incompatible or unreadable
+/// discovery is a refusal, including while waiting after a successful spawn.
+fn observed_start(
+    found: color_eyre::Result<crate::local_api::Discovered>,
+    launched: bool,
+) -> Option<ControlReply> {
+    use crate::local_api::Discovered;
+    match found {
+        Ok(Discovered::Absent) => None,
+        Ok(Discovered::Live(_)) if launched => Some(ControlReply::done("Started Hex")),
+        Ok(Discovered::Live(_)) => Some(ControlReply::unchanged("Hex is already running")),
+        Err(error) => Some(ControlReply::error("failed", error.to_string())),
+    }
+}
+
 /// How long `hex start` keeps watching for a Hex to answer after a launch
 /// that can't become one has exited.
 #[cfg(not(target_os = "macos"))]
@@ -20,11 +35,8 @@ const STILL_STARTING: &str = "Started Hex; it isn't answering yet (it may be loa
 pub(super) fn start(output: Output) -> u8 {
     use std::time::{Duration, Instant};
 
-    if let Some(pid) = crate::local_api::running_pid() {
-        return print(
-            ControlReply::unchanged(format!("Hex is already running (pid {pid})")),
-            output,
-        );
+    if let Some(reply) = observed_start(crate::local_api::discover(), false) {
+        return print(reply, output);
     }
     let arguments = open_arguments(
         installed_bundle().as_deref(),
@@ -45,11 +57,8 @@ pub(super) fn start(output: Output) -> u8 {
     }
     let started = Instant::now();
     while started.elapsed() < Duration::from_secs(20) {
-        if let Some(pid) = crate::local_api::running_pid() {
-            return print(
-                ControlReply::done(format!("Started Hex (pid {pid})")),
-                output,
-            );
+        if let Some(reply) = observed_start(crate::local_api::discover(), true) {
+            return print(reply, output);
         }
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -106,8 +115,8 @@ pub(super) fn reopen_after_restart(old: Option<crate::local_api::ExitWatch>) -> 
 fn start_reply() -> ControlReply {
     use std::time::{Duration, Instant};
 
-    if running() {
-        return ControlReply::unchanged("Hex is already running");
+    if let Some(reply) = observed_start(crate::local_api::discover(), false) {
+        return reply;
     }
     #[cfg(target_os = "linux")]
     if crate::linux::service::instance_answers() {
@@ -125,13 +134,6 @@ fn start_reply() -> ControlReply {
         .stderr(std::process::Stdio::null());
     #[cfg(target_os = "linux")]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP: no console, and
-        // Ctrl-C in this terminal doesn't reach it.
-        command.creation_flags(0x0000_0008 | 0x0000_0200);
-    }
     // A Windows `hex app` from a 2.3.1 install's layout starts the managed
     // copy and exits instead of becoming Hex, so its exit is a start in
     // progress. Asked before the spawn, because that is the launch it
@@ -140,7 +142,13 @@ fn start_reply() -> ControlReply {
     let legacy_handoff = crate::updater::legacy::will_take_over();
     #[cfg(not(target_os = "windows"))]
     let legacy_handoff = false;
-    let mut child = match command.spawn() {
+    #[cfg(target_os = "windows")]
+    keep_standard_handles_from_hex();
+    #[cfg(target_os = "windows")]
+    let spawned = spawn_outside_job(&mut command);
+    #[cfg(not(target_os = "windows"))]
+    let spawned = command.spawn();
+    let mut child = match spawned {
         Ok(child) => child,
         Err(error) => {
             return ControlReply::error("failed", format!("couldn't start Hex: {error}"));
@@ -156,8 +164,8 @@ fn start_reply() -> ControlReply {
     // can't become one gives up, and it gets a short grace first so the
     // successor of a Hex still finishing its drain is seen if it does arrive.
     loop {
-        if running() {
-            return ControlReply::done("Started Hex");
+        if let Some(reply) = observed_start(crate::local_api::discover(), true) {
+            return reply;
         }
         if exited.is_none()
             && let Ok(Some(status)) = child.try_wait()
@@ -194,6 +202,56 @@ fn start_reply() -> ControlReply {
             ),
         ),
         None => ControlReply::done(STILL_STARTING),
+    }
+}
+
+/// Windows hands a child every inheritable handle its parent holds, not only
+/// the standard ones it was given. This `hex`'s standard handles are
+/// inheritable when a shell started `hex.exe` with a pipe, or are the
+/// inheritable copies `hex.com` gives it (`hex.com` keeps its own originals
+/// from crossing over). Left so, the resident Hex would hold the caller's
+/// pipe open for as long as it runs, and a shell, `| head`, or `timeout`
+/// reading it would wait for Hex to quit. Hex gets NUL for all three, so
+/// none of them is needed past this process.
+#[cfg(target_os = "windows")]
+fn keep_standard_handles_from_hex() {
+    use windows_sys::Win32::Foundation::{
+        HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+    };
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: reads this process's standard handle and clears only its
+        // inherit flag; the handle stays open and usable here.
+        unsafe {
+            let handle = GetStdHandle(id);
+            if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
+    }
+}
+
+/// Spawns Hex outside the caller's job, so a terminal or `timeout` that ends
+/// its job when it closes doesn't take the resident Hex with it. A job that
+/// forbids breaking away refuses the spawn; Hex then starts inside it.
+#[cfg(target_os = "windows")]
+fn spawn_outside_job(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+    use std::os::windows::process::CommandExt;
+    // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP: no console, and Ctrl-C
+    // in this terminal doesn't reach it.
+    const DETACHED: u32 = 0x0000_0008 | 0x0000_0200;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    // What CreateProcess fails with in a job that forbids breaking away.
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    command.creation_flags(DETACHED | CREATE_BREAKAWAY_FROM_JOB);
+    match command.spawn() {
+        Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
+            command.creation_flags(DETACHED);
+            command.spawn()
+        }
+        spawned => spawned,
     }
 }
 
@@ -281,5 +339,26 @@ mod tests {
             strings(open_arguments(None, true, [])),
             ["-b", "anomaly.hex.test"]
         );
+    }
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+    use crate::local_api::Discovered;
+
+    #[test]
+    fn start_only_launches_for_absent_discovery() {
+        assert!(observed_start(Ok(Discovered::Absent), false).is_none());
+        for reason in [
+            "the running Hex speaks another local API version; update Hex or quit it",
+            "the running Hex's local API token is malformed; restart Hex",
+            "couldn't read discovery file",
+        ] {
+            for launched in [false, true] {
+                let reply = observed_start(Err(color_eyre::eyre::eyre!(reason)), launched);
+                assert_eq!(reply, Some(ControlReply::error("failed", reason)));
+            }
+        }
     }
 }

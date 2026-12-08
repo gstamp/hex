@@ -15,7 +15,7 @@ commands through each OS's thin adapter (`linux/app`, `windows/rune`); macOS's
 host is `macos_rune::control`. A command the running Hex can't do on its OS
 answers `unsupported` at runtime (exit 1) instead of being missing from the
 CLI; `hex status --json` lists the OS's `capabilities`. Today that is
-playground stories (`window story`) outside macOS and the local `model`
+`screenshot` outside macOS, `typed-text` outside Linux, and the local `model`
 tools on macOS.
 
 On Windows a terminal runs `hex` as `hex.com`, a console program that runs
@@ -50,31 +50,32 @@ hex
 ├── settings
 │   ├── list                       every setting: key, value, kind, choices, writable, about
 │   ├── get <key|prefix>           one setting, or every key under a prefix (`meetings`)
-│   └── set <key> <value>
+│   ├── set <key> <value>
+│   └── apply <file|->              a JSON object of key: value, all or none
 ├── model
 │   ├── list                       every model, its languages and size, installed or not
 │   ├── use <id> [--language L]    installed models only; never downloads or repairs
+│   ├── switch <id> [--language L] switch to an installed model, or download it first
 │   ├── install [id] [--language L] download, then switch to it (default: the selected model)
 │   ├── cancel                     stop a download or load in progress
-│   ├── import <path> [--name N]   Labs: check and copy in a GGUF; prints its custom-… id
-│   ├── rename <id> <name>         Labs: an import's picker name
-│   ├── repair <id>                Labs: rehash Hex's copy; ready again if it still matches
-│   ├── remove <id>                Labs: Hex's copy of an import (not the selected model)
+│   ├── import <path> [--name N]   check and copy in a GGUF; prints its custom-… id
+│   ├── rename <id> <name>         an import's picker name
+│   ├── repair <id>                rehash Hex's copy; ready again if it still matches
+│   ├── remove <id>                Hex's copy of an import (not the selected model)
 │   └── status|devices|check|transcribe <wav>  Linux and Windows, run in this process
 ├── commands
 │   ├── init                       create ~/.config/hex (local, no running Hex needed)
 │   └── check                      validate ~/.config/hex/hex.config.ts transformations
 ├── window
 │   ├── show [settings|models|modes|history|meetings]
-│   ├── hide                       close the window; Hex stays in the menu bar
-│   └── story <story> [--variant V] [--play]  the playground (Labs): open a story
+│   └── hide                       close the window; Hex stays in the menu bar
 ├── onboarding reset (alias restart)  replay the first run now; every OS (below)
 ├── history clear --yes            delete every retained dictation
-├── vocabulary                     the shared vocabulary (features/vocabulary.md)
+├── vocabulary                     the shared vocabulary
 │   ├── list [--json]              every term and its "sounds like" spellings
 │   ├── add <term> [--sounds-like a,b]  add a term, or new spellings to an existing one
 │   └── remove <term>              any case
-├── annotate (alias capture)       Annotate (features/capture.md)
+├── annotate (alias capture)       Annotate
 │   ├── start|stop|cancel|replay|status  record a capture, end or discard it, save the last 15 s, or report
 │   ├── list [--limit N]           the newest captures in the captures folder
 │   ├── show <capture>             one capture's words, files, and where it went
@@ -82,7 +83,7 @@ hex
 │   ├── route <capture> [--ask-jev]  what routing sees and decides; sends nothing
 │   └── inspect|zoom|frames|skill  Labs: read a capture for a coding agent (off by default)
 ├── screenshot [--pick]           Labs (macOS): shoot the display under the pointer and print the PNG's path; --pick opens the ⌘⇧4 picker
-├── labs [on|off <feature>]       list Labs features or turn one on/off; edits settings.json (features/labs.md)
+├── labs [on|off <feature>]       list Labs features or turn one on/off; edits settings.json
 │   └── link <feature>             macOS: print hex://labs/<feature>, the link that opens Hex's Labs page on that lab's group
 ├── check-for-updates              check for an update now
 ├── launch-at-login [on|off]       report or change Launch at Login (macOS: installed Hex.app only; Windows Run key; Linux XDG autostart)
@@ -163,7 +164,7 @@ same.
 with `busy` while anything records or a shortcut gesture is in progress. The
 menu bar's Paste Last Dictation does nothing in that case.
 
-On a Mac with [Labs › Paste Last picker](features/dictation.md#paste-last-picker-labs-macos)
+On a Mac with Labs › Paste Last picker
 on, the same command immediately pastes the newest eligible dictation or
 Annotate capture. It does not open a picker or send the capture anywhere. Its
 reply acknowledges queue admission, not receipt by the focused app.
@@ -226,12 +227,16 @@ already on `fpath`.
 OS; `hex models` is an alias for `hex model`. An import's id is `custom-` and
 the first 16 hex digits of its SHA-256, and every model command takes it. One
 that is missing or changed answers `model-unavailable` with the reason.
+An import offers the languages its `general.languages` declares (`nb` is
+Norwegian Bokmål); a Parakeet whose header carries a language prompt
+(`stt.parakeet.prompt.dictionary.locales`) is given the selected language.
+Importing the same file again rereads what its header declares.
 `model list` also looks in the Hugging Face cache and says where each model
 comes from (`download`, `hex`, `imported`, or `found: owner/name@abcdef1`); a
 compatible file there that isn't a catalog model is listed as `custom-<first 16
 hex of its blob>` `(not tested by Hex)`, and `model use` with that id checks it
 in full and uses it where it is. `remove` on a found file only forgets it
-([own models](features/own-models.md)).
+(see [Speech models](../README.md#speech-models)).
 
 `model use` switches only to a downloaded model and checks it on disk; it never
 downloads or repairs one (`model install` does). It keeps that model's own
@@ -251,7 +256,7 @@ can't be the saved other choice (Apple Speech) answers `unavailable`, the
 selection already running answers `changed: false`, and with the Lab off it
 answers `unavailable`.
 
-`vocabulary` edits the [shared vocabulary](features/vocabulary.md) through the
+`vocabulary` edits the shared vocabulary through the
 running Hex, which saves settings and reloads them as a window edit would.
 Terms match in any case; `add` of a term already listed only merges new
 spellings, and replies `changed: false` when there are none.
@@ -283,7 +288,7 @@ environment, so Hex passes each `HEX_*` variable to `open --env`. `start`
 takes them from the shell that runs it, `restart` from the running Hex. The
 values are never logged.
 
-`annotate` (or its old name `capture`) drives [Annotate](features/capture.md),
+`annotate` (or its old name `capture`) drives Annotate
 in every macOS, Linux, and Windows build; with `capture.enabled` off it refuses with
 `feature-off`. On Linux, `list`, `show`, `route`, and `send` run in the
 `hex` process itself and `start`, `stop`, and `cancel` are handed to the
@@ -306,7 +311,7 @@ are still writing is refused with `busy`. Every action is idempotent.
 optional), a path, or `latest` (newest readable completed package, not a paste receipt).
 `show` reads [both formats](hex-annotation.md) in place. `send` on legacy originals
 is refused rather than modifying them. `list`, `show`, and `route` read the captures
-folder and need only the experiment; `send` needs captures on and a listening
+folder without needing the listener; `send` needs Annotate on and a listening
 Hex. `send` with `--to` takes a session ID; for the newest capture it also
 takes a name its route lists, and it acts as the capsule's pick, so the
 capsule's Undo follows it. Without `--to` it goes where the capture's route
@@ -314,7 +319,7 @@ capsule's Undo follows it. Without `--to` it goes where the capture's route
 newest capture only, also saves a rule sending its site or app there, as the
 capsule's ⇧⏎ does. Its reply says what became of it (`Sent to …`,
 `Queued for …` when OpenCode didn't answer, which Hex retries). `route` is
-Scrawl's `route --explain` (`--explain` is accepted); `--ask-jev` asks Jev
+what routing sees and decides (`--explain` is accepted); `--ask-jev` asks Jev
 again, one network call. An unknown capture is refused with `not-found`.
 
 `inspect`, `zoom`, `frames`, and `skill` are Labs › Agent tools for captures
@@ -326,15 +331,18 @@ from PATH when one is installed, as the engine's own `extract_frames_range`
 does. While the lab is off they refuse
 with that switch's name. `inspect [<capture>]` prints `summary.md`; `--marks`
 prints one line per mark (`#2 ✎② 0:09 circled · m2`), or `No marks`; `--json`
-prints `scrawl.json` pretty, or with `--marks` the marks as a JSON array.
+prints `annotation.json` (or legacy `scrawl.json`) pretty, or with `--marks` the marks as a JSON array.
 `zoom [<capture>] (--at <M:SS|secs|phrase> | --mark <n|id> [--frame N])
-[--span secs] [--frames N] [--full]` writes a dense sheet of frames around
+[--span secs] [--frames N] [--full] [--json]` writes a dense sheet of frames around
 that moment into `<bundle>/zoom/` and prints its path, `0:09.500 → 0:11.500,
 12 frames: #1 0:09.500, …`, and `Said: “…”` when anything was said over the
 window; for a mark it prints the mark's line first. `frames [<capture>]
---from <M:SS|secs> --to <M:SS|secs> [--fps 4]` writes one PNG per frame into
+--from <M:SS|secs> --to <M:SS|secs> [--fps 4] [--json]` writes one PNG per frame into
 `<bundle>/zoom/range-*/`, clamped to the recording's length and at most 240
-frames a call, and prints each path. `skill` prints the
+frames a call, and prints each path. With `--json`, `zoom` prints one object
+(`path`, `from_ms`, `to_ms`, `cells` of `index`/`time_ms`/`time`, `said`, and
+`mark` as `inspect --marks --json` gives it or `null`) and `frames` prints
+`from_ms`, `to_ms`, `fps`, and `paths`; without it the text is unchanged. `skill` prints the
 [`hex-annotate`](../skills/hex-annotate/SKILL.md) skill this Hex ships: the
 same guide the Annotate pane's Agents section writes into a coding agent's
 folder while Labs › Install agent skill from Annotate is on.
@@ -353,6 +361,18 @@ recording" or "already starting". Once `meeting.state` is `transcribing`,
 `record` is refused the same way, naming the transcription; only `idle`
 starts a new recording.
 
+`meetings stop --id <id>` (`meeting-stop` with `"id"`) stops only that
+meeting, the id `meeting.id` in `hex status --json` and `hex meetings list
+--json` print: a different meeting recording, or one still starting (it has no
+id yet), is left running and the stop answers `meeting-mismatch` (exit 1), so a
+caller's late stop never ends the next meeting. The recorder checks the id
+again when it stops, so a meeting that ends and is followed by another between
+the two checks keeps the new one running. Without `--id` it stops
+whatever is recording, as before. A `meetings record` reply sent once the
+recording has started carries that id as `"id"` (`--json`), ready for
+`meetings stop --id`; the reply sent after 8 s without a confirmed recording
+has no `"id"`.
+
 `meetings delete <id>` is the Meetings pane's Delete, carried out by the
 running Hex on every OS: it moves the meeting's exported Markdown, any
 separate notes file Hex tracks, and then its recording folder to the Trash,
@@ -364,6 +384,88 @@ the final transcript of a run Hex quit during, is refused with its own code
 (see Error codes) and exit 1, and nothing moves. It asks no confirmation and
 works whether or not Meetings is on, so a caller should ask the person first
 and offer the same two-step confirmation the pane does.
+
+## `hex dev call-window` (dev builds, macOS)
+
+`hex dev call-window` reads another app's windows through Accessibility and
+reports what is there. It exists to measure, before Hex names speakers from a
+call app's tiles, what those tiles expose and what a read costs.
+It is not a control command and has no `/control` wire form.
+
+Dev builds only: a stable `hex` leaves it out of `hex dev --help` and refuses
+it as an unknown command (exit 2), and a stable Hex answers its route with
+`404 accessibility-probe-unavailable`. macOS only: Windows and Linux Hex have
+no Accessibility client (UI Automation, AT-SPI) to read another app with.
+
+```ts
+hex dev call-window
+├── dump  (--app <bundle-id> | --pid <pid>) --out <file>   one snapshot of every window's tree, as JSON
+└── watch (--app <bundle-id> | --pid <pid>) --out <file>   one JSON line per read, then a summary
+    ├── --interval-ms N (250, at least 50)   --duration SECONDS (60, at most 3600)
+    ├── --id-prefix P | --class-contains S | --label REGEX   report the elements any of these match
+    └── --cue-every SECONDS                  print "Speak now" and mark the moment in the file
+both:  --enable-web-accessibility            ask a Chromium or Electron app for its web tree
+       --max-nodes N (dump 20000, watch 4000; at most 20000)
+       --max-depth N (80; at most 200)       --deadline-ms N (dump 5000, watch 1000; at most 5000)
+```
+
+- **Where the read runs.** In the running Hex, on one of its local API workers,
+  not in the `hex` command. macOS grants Accessibility to the app; a command
+  started from a terminal is judged by that terminal's grant, and one over SSH
+  has none. The command posts each read to `POST /dev/accessibility-probe`
+  with the same discovery file and bearer token as every other route, and
+  writes the reply to the file itself. Hex not running, or not allowed to use
+  Accessibility, is an error (exit 1) that says which; nothing prompts.
+- **It only reads.** It never clicks, focuses, raises or types, and it reads
+  every window the app lists, in front or not. Hex's own window is refused
+  (`own-process`).
+- **Web content is off until asked.** A Chromium or Electron app (Slack, Teams,
+  Chrome, Arc, Brave, Edge) builds its web accessibility tree only when an
+  assistive app asks. The command asks only with
+  `--enable-web-accessibility`, and only on its first read: that sets
+  `AXManualAccessibility` on the app, which changes how it behaves until it
+  quits (it keeps computing the tree, and may act as it does for a screen
+  reader). Without the flag, a read with no web content says so and names the
+  flag. With it, `dump` waits up to 3 s for the tree to appear.
+- **Privacy.** The output holds other people's names and on-screen text. It is
+  written only to `--out`, created or replaced with mode 0600; a path that is
+  a symbolic link is refused. Hex's logs get counts and timings (`pid`,
+  elements, elapsed, matches), never the tree, and no event is recorded. A
+  password field's value is never asked for, nor anything below it; a value
+  over 4,096 characters is not asked for, and other strings keep their first
+  512 UTF-16 units.
+- **Budgets.** One read asks at most `--max-nodes` elements across all windows,
+  breadth first, `--max-depth` levels below a window, for `--deadline-ms`
+  (checked between elements), with the Accessibility client's 0.25 s timeout on
+  each message. An element costs two messages: its attributes and children
+  together, then its value. One read runs at a time (`busy` otherwise).
+
+`dump` writes one JSON object: `time_ms` (Unix), `pid`, `frontmost`,
+`elapsed_ms` (the read alone, measured in Hex), `windows`, `nodes` (elements
+asked), `unreadable` (elements that did not answer), `cut_short` (the budgets
+that stopped it: `nodes`, `depth`, `deadline`; empty for a whole tree),
+`web_areas`, `web_nodes` (elements below a web area), and `tree`: each window
+as nested elements with `role`, `subrole`, `title`, `description`, `value`,
+`dom_id`, `dom_classes` and `children`, empty ones left out.
+
+`watch` writes one line per read, `{"type":"read", …}` with the same fields
+but `matches` in place of `tree`: each matching element without its children,
+and its `path` (the window's index, then each child's index on the way down,
+so an element is below another when its path starts with the other's). A read
+that fails after the first is `{"type":"error","code":…}` and is counted;
+the first read's failure ends the watch. `--cue-every` adds
+`{"type":"cue","time_ms":…}` lines. A read that overruns the interval skips
+ticks rather than queueing reads. It ends by printing reads and failures,
+median and worst elapsed milliseconds, median element count, reads cut short,
+and reads with a match. Ctrl-C ends it without the summary; the lines written
+stay.
+
+```sh
+hex dev call-window dump --app com.tinyspeck.slackmacgap --enable-web-accessibility --out ~/huddle-tree.json
+hex dev call-window watch --app com.tinyspeck.slackmacgap --out ~/huddle-watch.jsonl \
+  --duration 120 --interval-ms 100 --cue-every 15 \
+  --id-prefix huddle-grid-gridcell- --class-contains active_speaker --label "profile|audio is"
+```
 
 ## Exit codes
 
@@ -412,16 +514,16 @@ audio/wav`. The route answers each piece's transcript
 (`{"transcript": "…", "durationMs": …}`) or a code such as
 `model-not-ready`, `unsupported-audio`, `queue-full`, or `resource-exhausted`.
 
-## Wire format (version 4)
+## Wire format (version 6)
 
 Requests are flat objects tagged by `command` (kebab-case):
 
 ```json
-{"version": 4, "command": "meeting-record", "title": "Design sync"}
-{"version": 4, "command": "settings-set", "key": "sound_effects", "value": "off"}
-{"version": 4, "command": "dictation", "action": "start"}
-{"version": 4, "command": "dictation", "action": "start", "print": true}
-{"version": 4, "command": "dictation", "action": "stop", "print": true}
+{"version": 6, "command": "meeting-record", "title": "Design sync"}
+{"version": 6, "command": "settings-set", "key": "sound_effects", "value": "off"}
+{"version": 6, "command": "dictation", "action": "start"}
+{"version": 6, "command": "dictation", "action": "start", "print": true}
+{"version": 6, "command": "dictation", "action": "stop", "print": true}
 ```
 
 ```ts
@@ -430,14 +532,14 @@ dictation {action, print?, raw?}                 action: start | stop | toggle |
                                                  print (start and stop) answers `transcript`
 paste-last
 typed-text
-meeting-record {title?} | meeting-stop | meeting-copy-last | meeting-delete {id}
-settings-get {key?} | settings-set {key, value}
-model-list | model-use {model, language?} | model-install {model, language?} | model-cancel
-window-show {pane?} | window-hide | window-story {story, variant?, play}
+meeting-record {title?} | meeting-stop {id?} | meeting-copy-last | meeting-delete {id}
+settings-get {key?} | settings-set {key, value} | settings-apply {values}
+model-list | model-use {model, language?} | model-switch {model, language?} | model-install {model, language?} | model-cancel
+window-show {pane?} | window-hide | screenshot {action?}
 onboarding-reset
 history-clear | check-for-updates | launch-at-login {enabled?}
 vocabulary-list | vocabulary-add {term, sounds_like} | vocabulary-remove {term}
-scrawl-capture {action}                          action: start | stop | cancel | status; `capture` experiment
+scrawl-capture {action}                          action: start | stop | cancel | status; Annotate
 scrawl-capture-list {limit?} | scrawl-capture-show {capture}
 scrawl-capture-send {capture, to?, always?} | scrawl-capture-route {capture, ask_jev}
 ```
@@ -450,28 +552,29 @@ it sends the WAV itself to `POST /transcriptions` (see Transport above).
 Replies are tagged by `status`:
 
 ```json
-{"version": 4, "status": "done", "message": "Recording “Design sync”; …", "changed": true}
-{"version": 4, "status": "error", "code": "feature-off", "message": "Meetings are off; …"}
-{"version": 4, "status": "settings", "settings": [{"key": "sound_effects", "value": true,
+{"version": 6, "status": "done", "message": "Recording “Design sync”; …", "changed": true,
+  "id": "1790000500000-1002"}
+{"version": 6, "status": "error", "code": "feature-off", "message": "Meetings are off; …"}
+{"version": 6, "status": "settings", "settings": [{"key": "sound_effects", "value": true,
   "kind": "bool", "writable": true, "about": "Play recording and error tones"}]}
-{"version": 4, "status": "models", "models": [{"id": "parakeet_v3", "name": "…",
+{"version": 6, "status": "models", "models": [{"id": "parakeet_v3", "name": "…",
   "languages": ["en", "…"], "size": "…", "installed": true, "selected": true,
   "streams": true, "vocabulary": "bias", "supports_recognition_hints": false}]}
-{"version": 4, "status": "vocabulary", "entries": [{"term": "OpenCode",
+{"version": 6, "status": "vocabulary", "entries": [{"term": "OpenCode",
   "sounds_like": ["open code"]}, {"term": "Rune"}]}
-{"version": 4, "status": "scrawl-capture", "changed": true, "state": "idle",
+{"version": 6, "status": "scrawl-capture", "changed": true, "state": "idle",
   "bundle": "…/captures/1792933491953.scrawl", "elapsed_ms": null,
   "finishing": ["…/captures/1792933491953.scrawl"], "last": null}
-{"version": 4, "status": "scrawl-captures", "captures": [{"id": "1792933491953.scrawl",
+{"version": 6, "status": "scrawl-captures", "captures": [{"id": "1792933491953.scrawl",
   "bundle": "…", "created_at_ms": 1792933491953, "duration_ms": 4000, "mode": "window",
   "app": "Brave", "words": 12, "sent_to": {"session": "ses_…", "title": "Hex"},
   "queued": false}]}
-{"version": 4, "status": "scrawl-capture-detail", "id": "…", "…": "the list's fields",
+{"version": 6, "status": "scrawl-capture-detail", "id": "…", "…": "the list's fields",
   "window_title": "…", "transcript": "…", "note": null, "missing_transcript": null,
   "marks": 2, "keyframes": 3, "video": "…/video.mp4", "audio": null,
   "contact_sheet": "…/contact-sheet.jpg"}
-{"version": 4, "status": "scrawl-capture-route", "explanation": "Capture   …"}
-{"version": 4, "status": "transcript", "text": "Ship it."}
+{"version": 6, "status": "scrawl-capture-route", "explanation": "Capture   …"}
+{"version": 6, "status": "transcript", "text": "Ship it."}
 ```
 
 `done.changed` is `false` when the command found things already so ("Already
@@ -483,11 +586,12 @@ recording", "The window isn't open"). Setting `kind` is one of `bool`,
 
 ```json
 {
-  "version": 4, "status": "status",
+  "version": 6, "status": "status",
   "app_version": "2.3.1", "pid": 31708, "memory_footprint_bytes": 412000000,
   "listener": {"running": true, "status": "Listening"},
   "capture": {"state": "idle", "recording": null, "pending_jobs": 0},
-  "meeting": {"state": "recording", "title": "Design sync", "elapsed_seconds": 723},
+  "meeting": {"state": "recording", "id": "1790000500000-1002", "title": "Design sync",
+              "elapsed_seconds": 723},
   "model": {"id": "parakeet_v3", "name": "…", "language": "en", "installed": true,
             "preparing": null, "downloaded_bytes": 0, "error": null,
             "backend": {"kind": "vulkan", "device": "AMD Radeon RX 9060 XT",
@@ -513,6 +617,14 @@ meeting.state       idle | starting | recording | stopping | transcribing
                     (stopping: stop was asked and the recorder is finishing that
                     meeting, or the one it was still starting; a new recording
                     can start once it reads idle)
+meeting.id          the recording's meeting id while recording or stopping (and, with Labs ›
+                    Meeting events for other apps on, while transcribing), else null;
+                    older Hex omits it
+meeting.started_at_ms  Unix epoch milliseconds the recording started, the same on every poll,
+                    while recording or stopping with Labs › Meeting status in the API on;
+                    absent otherwise
+meeting.transcription  {"transcribed_ms", "total_ms"} while transcribing with Labs › Meeting
+                    status in the API on and audio left to read; absent otherwise
 model               the saved selection; installed is about that model
 model.backend       {"kind", "device", "crash_fallback"} for the model actually loaded, or null before a
                     load and once it unloads; kind is cpu, vulkan, cuda, rocm, metal, or another backend's
@@ -529,7 +641,7 @@ update              current | checking | available | unavailable
 `memory_footprint_bytes` is the physical footprint Activity Monitor shows.
 `permissions.transcription_model` is about the model Hex runs, the fallback
 included, so a missing import with a downloaded fallback is ready.
-`labs` lists the [Labs](features/labs.md) features turned on; older Hex omits it.
+`labs` lists the Labs features turned on; older Hex omits it.
 
 ### Error codes
 
@@ -545,6 +657,8 @@ confirmation-required  clears history; pass --yes
 shortcut-in-use        another Hex shortcut already uses that binding
 not-found              no such capture (or no readable supported annotation manifest), or no meeting with that id
 meeting-recording      deleting a meeting that is still recording
+meeting-mismatch       `meeting-stop` named an id, but another meeting (or one still
+                       starting) is recording; it keeps recording
 meeting-transcribing   deleting a meeting that is still transcribing
 meeting-notes          deleting a meeting while Hex writes its notes
 meeting-final-pending  deleting a meeting that is waiting for its final transcript
@@ -578,6 +692,13 @@ Changes go through the same rules as the window and are saved by the app,
 which then reloads them live; an open window adopts the change unless it has
 an unsaved edit.
 
+`hex settings apply <file|->` reads one JSON object of key to value and applies
+it all or none: undeclared settings keep their values, and dependent keys may
+come in any order. `transcription.model` and `transcription.language` are
+selected, never downloaded. With Hex running the values are saved and adopted
+live as `set`; with it stopped they are written to `settings.json` under the
+service lock (Linux), waiting up to 35 s for a Hex that holds it.
+
 On macOS, Windows, and Linux on X11, `keyboard_model_switching.enabled` opts
 into switching the shared speech-model picker on keyboard input-source changes.
 The JSON setting `keyboard_model_switching.mappings` maps enabled input-source
@@ -586,8 +707,10 @@ IDs to a model and a language it supports, for example
 Source IDs are macOS input-source IDs, Windows keyboard layout handles
 (`04190419` for Russian), or X11 XKB layouts (`ru`, `de(neo)`). Omit a source
 for "Don't switch"; Apple Speech can't be mapped. Automatic switches load
-installed models only; they never download them. Enabling or editing the active
-mapping applies it; launching Hex does not reapply it. Wayland has no general
+installed models only; they never download them. A due switch waits while a
+dictation or a meeting records, so a call keeps the model it started with.
+Enabling or editing the active mapping applies it; launching Hex does not
+reapply it. Wayland has no general
 protocol for the active layout, so there Hex keeps the settings but does not
 observe input-source changes or show these controls.
 
@@ -599,7 +722,8 @@ carry `speech`, a model and a language it supports, for example
 for "Don't switch". When the app in front changes, Hex matches the mode by
 application, waits 300 ms, then prepares its choice through the same
 installed-only path as a manual pick; it never downloads a model and a
-recording holds a due switch until it is idle. Matching is by application on
+dictation or meeting recording holds a due switch until it is idle, so a call
+keeps the model it started with. Matching is by application on
 both macOS and Windows, and a mode's website rules are ignored, so a mode
 chosen only by website never switches. Hex's own window, and a moment with no
 app in front, are ignored: they neither schedule nor cancel a switch, so
@@ -634,10 +758,11 @@ support this lab.
   Off, they are refused with `invalid-value`, and turning the toggle off puts
   a shortcut on one back to its default. Elsewhere one alone still needs a
   modifier.
-- On Windows with the same toggle on, `capslock`, `insert`, `home`, `end`,
-  `pageup`, or `pagedown` may be a shortcut alone, for example
+- On Windows, `capslock` may be a shortcut alone out of the box, for example
   `hex settings set dictation_hotkey capslock`. Hex keeps the Caps Lock
-  presses the shortcut fires on, so the lock does not flip.
+  presses it records or the shortcut fires on, so the lock does not flip.
+  Only `insert`, `home`, `end`, `pageup`, and `pagedown` alone need
+  Labs › Special keys alone.
 - `second_dictation_hotkey` (unbound by default; `none` clears it) is a
   second shortcut that dictates exactly as `dictation_hotkey` does, such as a
   key on an external keyboard. It acts only while
@@ -662,8 +787,8 @@ support this lab.
 - `json` settings (modes, extra dictation shortcuts, meeting providers,
   excluded calendars) take the JSON value the file stores.
 - `ui_language` takes `en`, `pl`, `zh` (Simplified Chinese), `zh-Hant`
-  (Traditional Chinese), `ja`, `de`, `es`, `uk`, `pt`, `fr`, `ru`, `hu`, or
-  `none` (follow the system language), the same languages Settings offers.
+  (Traditional Chinese), `ja`, `de`, `es`, `uk`, `pt`, `fr`, `ru`, `hu`,
+  `tr`, or `none` (follow the system language), the same languages Settings offers.
   Following the system, a Chinese locale with the Hant script or the TW, HK,
   or MO region shows Traditional Chinese; other Chinese locales show
   Simplified.
@@ -672,17 +797,18 @@ support this lab.
   another channel than the build's offers that channel's current release
   ("Switch to Stable 2.3.1" in the window); Hex installs it only once you
   confirm there. Versions are never compared.
-- With the `capture` experiment, `capture.*` keys appear:
+- Annotate exposes `capture.*` keys:
   `capture.enabled`, `capture.hotkey` (default `option+shift+s`),
-  `capture.list_hotkey` (the capsule's send-to list, default
-  `option+shift+v`), `capture.transcriber`, `capture.folder`,
-  `capture.media_days`, `capture.bundle_days`, `capture.routing`,
+  `capture.replay_hotkey` (reopen the last capture's capsule),
+  `capture.transcriber`, `capture.folder`, `capture.media_days`,
+  `capture.bundle_days`, `capture.routing`,
+  `capture.routing.agent_host` (`hex settings set capture.routing.agent_host <ssh-host>`
+  when OpenCode runs on another computer over SSH; `HEX_AGENT_HOST` overrides
+  at runtime), `capture.routing.agent_opencode` (`HEX_AGENT_OPENCODE`), and
   `capture.show_overlays_in_recordings` (default off; on lets screen
-  recordings, Hex's captures included, show its overlays), and
-  `capture.capsule_flow` (`list`, the default, `toast`, `menu_bar`, `cursor`
-  or `notch`: the capsule's flow after a capture, prototypes to compare). Both
-  capture shortcuts need a key, and `capture.enabled on` needs both free; on
-  a Mac whose Paste Last is still ⌥⇧V, rebind one of the two first.
+  recordings, Hex's captures included, show its overlays). Capture shortcuts
+  require a non-modifier key and must not collide with active dictation or
+  Paste Last bindings.
 - `meetings.retention` is `day`, `week`, `month`, `forever`, or `none` (the
   default: meetings recorded since the default began are kept 7 days, and
   older ones stay until you choose). Hex moves meetings that ended longer
@@ -692,7 +818,8 @@ support this lab.
 - `meetings.audio_retention` is `day`, `week`, `month`, `forever`, or `none`
   (the default; Meetings › Settings › After a meeting › Keep audio). A
   finished meeting's WAVs move to the Trash on that window while its
-  transcript, notes, summary, and Markdown stay; `none` follows
+  transcript, notes, summary, and Markdown stay; a meeting whose final
+  transcript is missing keeps its WAVs. `none` follows
   `meetings.retention`.
 - `transcription.model` and `transcription.language` are read-only here: use
   `hex model use`. `transcription_recents` and `meetings.calendar.connected`
@@ -724,7 +851,7 @@ Writable keys: `release_microphone_while_idle`,
 `paste_with_shift`, `ui_language`, `indicator_position`, `updates.channel`.
 
 `transcription.recognition_hints` is deprecated: recognition hints merged into
-the [vocabulary](features/vocabulary.md). `get` returns the vocabulary's terms,
+the vocabulary. `get` returns the vocabulary's terms,
 comma-separated, and `set` (or `apply`) adds the comma-separated names to it;
 `list` leaves the key out. Model listings keep `supports_recognition_hints`
 (true where the model reads the vocabulary as its prompt) beside the newer
@@ -752,11 +879,13 @@ fails when a new persisted setting has no key here.
 
 ## Compatibility
 
-`CONTROL_VERSION` is 4. A change that breaks a request or reply shape
+`CONTROL_VERSION` is 6. A change that breaks a request or reply shape
 increments it; adding a command, an optional request field, or a reply field
 does not. A `hex` from a different version gets `version-mismatch`; use the
 `hex` inside the running Hex.app, or restart Hex after updating. Version 2
 removed `permissions.input_monitoring` from the status reply; version 3 removed
 `voice-action` and `features.voice_action`; version 4 removed `commands-retry`,
 `settings-set.confirm`, `window-show` `commands`, `capture.recording` `voice`,
-`features.commands`, and `features.command_model`.
+`features.commands`, and `features.command_model`; version 5 removed
+`capture.capsule_flow`, the capsule prototypes' switch; version 6 removed
+`window-story` and `labs.playground`.

@@ -8,11 +8,9 @@ impl Feature {
     /// its translated row.
     pub const fn description(self) -> &'static str {
         match self {
-            Self::Meetings => "Record calls and keep a written copy (its own pane)",
             Self::VoiceFilter => {
                 "A Hex Microphone other apps can pick, with live voice filters (its own pane)"
             }
-            Self::Playground => "Browse scenes and stories in a window",
             Self::LiveText => {
                 "Show your words next to the small recording indicator (Dictation HUD) as you dictate, before the text is pasted"
             }
@@ -24,13 +22,6 @@ impl Feature {
             }
             Self::LiveTyping => {
                 "On Wayland, show your words in the text box as you speak, then Hex types the text there"
-            }
-            Self::LiveChapters => "Split a meeting's text into chapters while it records",
-            Self::ScreenVocabulary => {
-                "Names in the window you're dictating into help Hex spell them. Never saved. Parakeet needs Vocabulary help, and a dictation with terms runs after release instead of from the live stream."
-            }
-            Self::LearnFromCorrections => {
-                "When you fix a name in text Hex just pasted, add the corrected spelling to Vocabulary; Hex watches only that field, for up to 5 minutes, and sends nothing anywhere"
             }
             Self::TerminalPaste => "Paste with Ctrl+Shift+V, for apps that ignore Ctrl+V",
             Self::KeyboardModelSwitching => {
@@ -64,6 +55,9 @@ impl Feature {
             Self::NeutralVoice => {
                 "Rewrite dictations in chosen modes into plain, neutral wording on this Mac, so your writing style doesn't show"
             }
+            Self::PromptRewrite => {
+                "Turn dictations in chosen modes into a short prompt for coding agents on this Mac with Apple Intelligence: the goal first, then constraints, done when, and open questions as lists; short dictations and failed rewrites paste as heard (macOS)"
+            }
             Self::ModelSwitchShortcut => {
                 "One shortcut that swaps dictation to another model and language (model_switch_other), and back"
             }
@@ -87,7 +81,7 @@ impl Feature {
                 "Tell left and right Option, Command, Shift, and Control apart, so Right Command + Right Option doesn't trigger from the left keys"
             }
             Self::TapOrHold => {
-                "In Toggle mode, hold the shortcut to dictate until you let go; a short tap still starts and stops"
+                "In Toggle mode, hold the shortcut to dictate until you let go. A short tap still starts and stops."
             }
             Self::DoubleTapModifiers => {
                 "Double-tap mode also accepts a shortcut made only of Option, Command, Shift, Control, or Globe, with no letter or number key: tap it twice to dictate"
@@ -99,7 +93,7 @@ impl Feature {
                 "Offer Parakeet Ultra, a tuned Parakeet v3 from Moondream, in the speech model list"
             }
             Self::StandaloneSpecialKeys if cfg!(target_os = "windows") => {
-                "Use Caps Lock, Insert, Home, End, Page Up, or Page Down as a shortcut by itself"
+                "Use Insert, Home, End, Page Up, or Page Down as a shortcut by itself"
             }
             Self::StandaloneSpecialKeys => {
                 "Use Menu, Pause, or Scroll Lock as a shortcut by itself, such as Caps Lock remapped to Menu"
@@ -129,7 +123,7 @@ impl Feature {
                 "Show only downloaded speech models in the list, with the space they take"
             }
             Self::SectionKeyAlone => {
-                "Use the key left of 1 on ISO keyboards, § or a dead key such as ^, alone as a shortcut; Hex takes it from every app while it's bound"
+                "Use the key left of 1 on ISO keyboards, § or a dead key such as ^, alone as a shortcut. Hex takes it from every app while it's bound."
             }
             Self::MicrophoneKeyAlone => {
                 "Use the mic key in F5's spot on a Mac laptop keyboard as a shortcut; once set, Hex takes the key from other apps. If macOS's own Dictation still opens, change macOS's dictation shortcut in System Settings › Keyboard › Dictation."
@@ -171,12 +165,6 @@ impl Feature {
             Self::AnnotateReplay => {
                 "Save the last 15 seconds of your screen with hex capture replay or capture.replay_hotkey; macOS shows the screen-recording dot the whole time it's on (macOS 27+)"
             }
-            Self::MeetingImport => {
-                "Add an audio file to Meetings and turn it into text on this Mac"
-            }
-            Self::TranscriptEdits => {
-                "Select lines in a saved meeting transcript and delete them; summaries, copies, and the Markdown file use what's left"
-            }
             Self::CapsLockDictation => {
                 "Press Caps Lock to start and stop dictation; its light shows when Hex records and writes the text"
             }
@@ -208,7 +196,7 @@ impl Feature {
                 "Add a Select all or Deselect all button beside the Calendars row in Meetings settings, so every calendar is included or left out at once (macOS)"
             }
             Self::VoicePrompt => {
-                "Say \"rewrite this\" and then what you want; Hex redoes the text with the mode's AI model"
+                "Say \"rewrite this\" and then what you want. Hex redoes the text with the mode's AI model."
             }
             Self::CursorContext => {
                 "The mode's OpenCode rewrite uses the text around the cursor to spell names and terms right and fit where it pastes. That text goes to the mode's model, which may be a cloud provider; password fields are never read"
@@ -234,6 +222,9 @@ impl Feature {
             Self::ModesEditor => {
                 "Edit each mode's apps and websites, corrections, OpenCode rewrite (on or off, and its model), and transformations in a Modes pane; Output stays the read-only view"
             }
+            Self::SkipShortRewrites => {
+                "Paste dictations shorter than a word count you choose for each mode in the Modes pane right away, with your corrections but without the OpenCode rewrite; longer dictations rewrite as before, and a mode left at Off always rewrites"
+            }
             Self::VocabularyFiles => {
                 "Import terms from a CSV file into the vocabulary sheet, merging them into the list, and export the list as a CSV file"
             }
@@ -245,6 +236,18 @@ impl Feature {
             }
             Self::AnnotateAgentInstall => {
                 "Adds an Agents section to the Annotate pane: one checked row per coding agent writes the hex-annotate skill into its own skills folder, a row copies the npx skills add command, and on macOS the Command-line tool row links hex onto PATH (/opt/homebrew/bin, /usr/local/bin, else ~/.local/bin) without replacing a hex another program owns"
+            }
+            Self::AnnotateShortcutPastes => {
+                "While a finished capture's capsule shows Paste (no suggestion, no sessions, or OpenCode not running) and no list is open, the Annotate shortcut pastes the capture into the app in front as clicking Paste does; the next press records, and a capsule with a suggestion still opens the search (macOS)"
+            }
+            Self::AnnotateLastSession => {
+                "When you pick a session for a capture, Hex remembers it for that site, terminal folder, or app, and the next capture of the same one within a day lists that session first as a suggestion. Nothing is sent on its own, a saved rule still decides first, and Undo forgets the pick. The picks stay on this computer in Hex's data folder"
+            }
+            Self::AnnotateRepeatSend => {
+                "After you pick a session for a capture, the next capture of the same site, terminal folder, or app within five minutes is sent to that session when the Undo countdown ends, marked Same as last. Each send keeps the run going for another five minutes. Undo takes the capture back and ends the run, and a saved rule still decides first. The picks stay on this computer in Hex's data folder"
+            }
+            Self::AnnotateArrowSuggestions => {
+                "When a capture finishes and Hex has sessions to offer, the capsule opens with up to five of them, most likely first and the best one highlighted. Up and Down move the highlight, Return sends the capture there, Shift-Return also saves a rule, and Escape or a click elsewhere folds the list. While the list is open those keys go to Hex and not to the app in front; everything else you type still reaches the app (macOS)"
             }
             Self::Signature => {
                 "Each normal dictation pastes with your signature on its own line at the end, and Paste Last and History keep the same text; not added to raw, printed, or API output"
@@ -267,6 +270,9 @@ impl Feature {
             Self::StopAnyCallRecording => {
                 "An offered, calendar, or by-hand call recording stops on its own 30 s after its call app leaves the microphone, as Always record's Stop when the call ends does, which still governs Always record; a recording started by hand watches the one call app holding the microphone when it starts"
             }
+            Self::MeetingApiStatus => {
+                "Let apps using Hex's local API read a recording meeting's microphone and system audio levels and when it started, and how much of the recording the final transcript has covered after you stop; no audio or transcript text is shared"
+            }
             Self::ClipboardPhrase => {
                 "Each time you say the phrase in a normal dictation (\"my clipboard\" by default, at least two words), Hex puts the clipboard's text there in double quotes after processing and before it pastes, and Paste Last and History keep the same text. An empty clipboard leaves the words as spoken; raw and API output are left alone"
             }
@@ -281,6 +287,51 @@ impl Feature {
             }
             Self::MiddleMouseDictation => {
                 "Hold the middle mouse button for half a second to start a hands-free dictation and long-press again to finish; the dictation shortcut can finish it too, and a long press finishes a hands-free dictation the shortcut started. Clicks still reach the app, and Escape cancels a hands-free dictation and stays out of the app (macOS)"
+            }
+            Self::ScreenshotAutoClose => {
+                "With Screenshots on, each shot's or recording's card in the corner closes by itself once it has rested five seconds with the pointer off it, no note on it, and not open in the editor; moving the pointer onto a card holds it, and the count starts again when the pointer leaves. The file is already saved, and Restore Last Capture brings a closed card back. Off, cards stay until you close them (macOS)"
+            }
+            Self::HideMeetingMenuBarTimer => {
+                "Show only Hex's recording icon in the menu bar while a meeting records, without the elapsed time beside it; the menu still shows the elapsed time (macOS)"
+            }
+            Self::DictationMenu => {
+                "Add Start Dictation to the menu bar, which reads Stop Dictation while a dictation records. It does what the dictation shortcut and hex dictation toggle do, into the app that was in front, with the same sounds and indicator (macOS)"
+            }
+            Self::LiquidGlassHud => {
+                "Give the dictation HUD and Hex's other floating panels (the meeting capsules, Annotate's capsule and session list, the Paste Last picker, the screenshot card, and the voice remote echo) one smoked Liquid Glass shell with a hairline edge. The HUD appears at once when recording starts, and a hover control locks a held dictation hands-free and finishes it once locked; processing stays stock (macOS)"
+            }
+            Self::VoiceRemote => {
+                "Run short standalone spoken commands such as \"scroll down\", \"scroll to bottom\", \"go to <session>\", and \"go back\" silently without touching the clipboard or moving the pointer, with a brief HUD echo (macOS, developer builds)"
+            }
+            Self::MeetingRadar => {
+                "Mute a call's playback to your ears from the recording indicator while Hex keeps recording and transcribing, and show a quiet alert card when remote speakers mention your watched names or topics (labs.meeting_radar_terms, macOS, developer builds)"
+            }
+            Self::MeetingShortcut => {
+                "Start a meeting recording when idle, or stop and transcribe the active one, with a keyboard shortcut (meetings.hotkey)"
+            }
+            Self::UnifiedCapture => {
+                "With Screenshots on, the screenshot and record shortcuts open one picker with a bar under the menu bar: Screenshot or Record, and Area, Window, or Full screen. Nothing dims until you drag. Holding Shift alone closes the picker and starts an Annotate capture of the window under the pointer, drawing at once. Dragging a card from the corner shows a Trash target beside the stack. Off, the picker, the recording toolbar, and the cards work as before (macOS)"
+            }
+            Self::MeetAppSpeakerNames => {
+                "With Speaker names on, a meeting recorded while Chrome, Edge or Brave holds the microphone reads the installed Google Meet app's own window (never a browser tab) through UI Automation every half second, and names remote speakers from who it marks as speaking, as Speaker names does for Slack huddles. Meet shows no account ids, so two remote people with the same name count as one. Off, no Meet window is read (Windows)"
+            }
+            Self::RiseAndFallSounds => {
+                "General › Sounds lists Rise and fall: Soft tone's rising start, a stop falling from A4 to E4 an octave under Soft tone's, and Classic keys' cancel and error, with no done sound. Turning it on changes no sounds until you choose the set; off, a saved Rise and fall plays Classic keys and stays chosen for when it is back on"
+            }
+            Self::ClassicIndicator => {
+                "Draw the dictation indicator as Hex's classic slim red recording bar, morphing into a small blue or violet orb while transcribing and processing; off, the dot indicator draws as usual"
+            }
+            Self::KeepBluetoothMicWarm => {
+                "Keep a Bluetooth headset's microphone open between dictations on macOS so recording starts right away without profile switching; headset audio quality stays active while the microphone is open"
+            }
+            Self::AirPodsDirectCapture => {
+                "Capture dictation audio directly from connected AirPods over Bluetooth L2CAP/DoAP on Linux, keeping stereo A2DP playback active, preserving pre-press speech from AirPods hardware memory, and restoring stem media controls after release; off, zero background sockets or threads run (Linux)"
+            }
+            Self::AirpodsStereo => {
+                "On macOS 26 or later, with supported AirPods that expose Stereo HFP, keep them in 48 kHz stereo while Hex uses their microphone to dictate instead of switching output to call-quality mono, and hold the microphone transport warm so recording starts sooner. Activation is capability-gated and also attempted while audio is playing. Hex verifies a settled 48 kHz link before opening the microphone; if the headset cannot provide it, Hex releases the upgrade and uses the default profile. macOS's orange microphone indicator shows while the warm transport is held. Output volume and balance carry across each switch, and Hex returns the AirPods to standard playback when dictation goes idle, on sleep, or on quit. With \"avoid Bluetooth microphone\" on (the default) it activates only when AirPods are the chosen or resolved microphone, for example with the lid closed. Spatial Audio is off while the lab is active, and squeezing a single stem acts as mute. Off, Hex behaves as before (macOS)"
+            }
+            Self::MeetingLifecycleEvents => {
+                "For apps using Hex's local API: hex status and /control also name a transcribing meeting by its id (a recording or stopping one is always named), and GET /meetings/events?events=lifecycle also sends meeting.starting, meeting.started, meeting.stopping, meeting.transcribing, meeting.discarded, and meeting.failed beside meeting.finished. Only ids leave Hex, never a title, path, transcript, error, or audio. Off, status and the events stream are as before"
             }
         }
     }

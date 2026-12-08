@@ -22,6 +22,8 @@ pub enum HotkeySlot {
     SecondDictation,
     /// Labs › Model switch shortcut.
     ModelSwitch,
+    /// Labs › Meeting shortcut.
+    Meeting,
     /// Labs › More dictation shortcuts (macOS): row `index`'s binding.
     ExtraDictation(usize),
     /// Labs › Terminal paste shortcut (Windows, Linux).
@@ -121,6 +123,20 @@ impl HotkeySlot {
                     && s.model_switch_hotkey
                         .as_ref()
                         .is_some_and(|b| b.key.is_some())
+            },
+        },
+        SlotDescriptor {
+            slot: Self::Meeting,
+            key: "meetings.hotkey",
+            get: |s| s.meetings.hotkey.as_ref(),
+            set: |s, b| s.meetings.hotkey = Some(b),
+            reset: |s| s.meetings.hotkey = None,
+            clear: Some(|s| s.meetings.hotkey = None),
+            reserved_against: |s, _| {
+                s.meetings.enabled
+                    && !crate::policy::Policy::current().locks(crate::policy::Lock::Meetings)
+                    && crate::labs::Feature::MeetingShortcut.saved_on(s)
+                    && s.meetings.hotkey.as_ref().is_some_and(|b| b.key.is_some())
             },
         },
         SlotDescriptor {
@@ -419,10 +435,9 @@ pub fn check_shortcut_policy(
     {
         return Err(ShortcutRefusal::MicrophoneKeyOnScreenshot);
     }
-    // Windows: Caps Lock or a navigation key alone needs Labs › Special keys
-    // alone.
+    // Windows: a navigation key alone needs Labs › Special keys alone.
     if cfg!(target_os = "windows")
-        && binding.is_lone_windows_special_key()
+        && binding.is_lone_navigation_key()
         && !settings.special_keys_allowed()
     {
         let key_name = binding

@@ -20,10 +20,9 @@ use crate::desktop::host::{DesktopAction, DesktopUpdateStatus};
 use crate::desktop::onboarding::PermissionState;
 use crate::meeting::watcher::{ControllerEvent, MeetingMenuState};
 use crate::recognition::RecognitionControl;
-use crate::rune_ui::story_link::{self, StoryLink};
 use crate::rune_ui::{Destination, Ui};
 
-use super::{Pump, Request, RuntimeHandle, bring_window_forward, show, window_visible};
+use super::{Pump, Request, RuntimeHandle, show, window_visible};
 
 /// How long a command waits for the listener's answer.
 const LISTENER_TIMEOUT: Duration = Duration::from_secs(3);
@@ -173,8 +172,8 @@ impl Pump {
                 "Transform typed text is Linux only",
             )),
             ControlCommand::Screenshot { pick } => screenshot(pick, reply),
-            ControlCommand::MeetingRecord { title } => self.meeting(false, title, reply),
-            ControlCommand::MeetingStop => self.meeting(true, None, reply),
+            ControlCommand::MeetingRecord { title } => self.meeting(false, title, None, reply),
+            ControlCommand::MeetingStop { id } => self.meeting(true, None, id.as_deref(), reply),
             ControlCommand::MeetingDelete { id } => {
                 Some(control::meeting_deleted(crate::meeting::delete(&id)))
             }
@@ -325,11 +324,6 @@ impl Pump {
             } else {
                 ControlReply::unchanged("The window isn't open")
             }),
-            ControlCommand::WindowStory {
-                story,
-                variant,
-                play,
-            } => Some(self.show_story(StoryLink::new(&story, variant, play))),
             ControlCommand::OnboardingReset => {
                 show(&self.window, Destination::Settings);
                 let window = self.window.clone();
@@ -383,6 +377,7 @@ impl Pump {
         &mut self,
         stop: bool,
         title: Option<String>,
+        expected_id: Option<&str>,
         reply: &SyncSender<ControlResponse>,
     ) -> Option<ControlReply> {
         if !crate::app_settings::meetings_enabled() {
@@ -391,7 +386,7 @@ impl Pump {
                 crate::app_settings::meetings_off_reason(),
             ));
         }
-        let request = match control::meetings::plan(&self.meeting_state, stop, title) {
+        let request = match control::meetings::plan(&self.meeting_state, stop, title, expected_id) {
             Ok(request) => request,
             Err(reply) => return Some(reply),
         };
@@ -412,10 +407,11 @@ impl Pump {
         let now = Instant::now();
         self.meeting_waiters.retain(|waiter| {
             let answer = match (event, waiter.stop) {
-                (Some(ControllerEvent::RecordingStarted { title, .. }), false) => {
-                    ControlReply::done(format!(
+                (Some(ControllerEvent::RecordingStarted { id, title, .. }), false) => {
+                    let message = format!(
                         "Recording “{title}”; `hex meetings stop` stops and transcribes it"
-                    ))
+                    );
+                    ControlReply::done_with_id(message, id.clone())
                 }
                 // A stop replies once the recorder has begun transcribing,
                 // as `hex meetings stop` documents, or once it discarded a
@@ -509,32 +505,6 @@ impl Pump {
         };
         show(&self.window, destination);
         Ok(ControlReply::done("Opened the window"))
-    }
-
-    /// `hex window story`: what a `hex://story/…` link does.
-    fn show_story(&mut self, link: StoryLink) -> ControlReply {
-        let enabled = crate::rune_ui::playground::enabled();
-        let mut message = format!("Opened the playground at {}", link.story);
-        if let Some(variant) = &link.variant {
-            message.push_str(&format!(", variant {variant}"));
-        }
-        if link.play {
-            message.push_str(", and played it");
-        }
-        self.window.update(move |_, tx| {
-            if let Err(why) = story_link::open(&link, tx) {
-                tracing::warn!(story = %link.story, %why, "hex window story opened only the window");
-            }
-        });
-        bring_window_forward();
-        if enabled {
-            ControlReply::done(message)
-        } else {
-            ControlReply::error(
-                "feature-off",
-                format!("{}; opened the window", story_link::PLAYGROUND_OFF),
-            )
-        }
     }
 }
 
@@ -1035,6 +1005,7 @@ mod tests {
             activity: Default::default(),
             last_completed_at: None,
             started_at: 0,
+            model_menu_cache: Default::default(),
         };
         let selection = TranscriptionSelection {
             model: TranscriptionModelId::WhisperLargeV3Turbo,

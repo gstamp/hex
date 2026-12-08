@@ -29,7 +29,7 @@ final class SpeechModelDownloadNetwork {
     @ObservationIgnored private var observers: [@MainActor (Bool) -> Void] = []
 
     init(
-        defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup),
+        defaults: UserDefaults? = KeyboardBridge.sharedDefaults,
         isUnmetered: Bool? = nil,
         watchesConnection: Bool = true
     ) {
@@ -254,7 +254,7 @@ final class KeyboardParakeetDownload {
     /// `--snap-state model-card-waiting|downloading|ready`: Home's card in each state on the
     /// simulator. The keyboard's limit is cleared, so nothing really downloads.
     func applyFixture(_ scene: String) {
-        let group = UserDefaults(suiteName: KeyboardBridge.appGroup)
+        let group = KeyboardBridge.sharedDefaults
         for key in [KeyboardParakeetSettings.enabledKey, KeyboardParakeetSettings.keyboardLimitKey, SpeechModelHomeCard.dismissedKey] {
             group?.removeObject(forKey: key)
         }
@@ -388,7 +388,7 @@ struct KeyboardParakeetStatus: View {
             if let line = line(now: context.date) {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(line)
-                        .font(.system(size: 13))
+                        .font(.subheadline)
                         .foregroundStyle(HexTheme.textBase)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("keyboard-parakeet-status")
@@ -398,7 +398,7 @@ struct KeyboardParakeetStatus: View {
                     }
                     if case .failed = download.state {
                         Button("Try again") { download.retry() }
-                            .font(.system(size: 13, weight: .medium))
+                            .font(.subheadline.weight(.medium))
                             .foregroundStyle(HexTheme.textBase)
                             .accessibilityIdentifier("keyboard-parakeet-try-again")
                     }
@@ -406,7 +406,7 @@ struct KeyboardParakeetStatus: View {
                     // process by itself.
                     if line == Self.unavailableLine(.loadFailed) {
                         Button("Try again") { Self.retryInKeyboard() }
-                            .font(.system(size: 13, weight: .medium))
+                            .font(.subheadline.weight(.medium))
                             .foregroundStyle(HexTheme.textBase)
                             .buttonStyle(MultilingualStatusButtonStyle())
                             .accessibilityIdentifier("keyboard-parakeet-retry-load")
@@ -427,7 +427,7 @@ struct KeyboardParakeetStatus: View {
                                 Text("Remove")
                             }
                         }
-                        .font(.system(size: 13, weight: .medium))
+                        .font(.subheadline.weight(.medium))
                         .foregroundStyle(HexTheme.textBase)
                         .buttonStyle(MultilingualStatusButtonStyle())
                         .accessibilityIdentifier("keyboard-parakeet-remove")
@@ -435,7 +435,7 @@ struct KeyboardParakeetStatus: View {
                     if offersMobileData, !multilingual, download.state == .idle, !download.isDownloaded,
                        download.hold == .notOnWiFi {
                         Button("Use mobile data") { download.useMobileData() }
-                            .font(.system(size: 13, weight: .medium))
+                            .font(.subheadline.weight(.medium))
                             .foregroundStyle(HexTheme.textBase)
                             .buttonStyle(MultilingualStatusButtonStyle())
                             .accessibilityIdentifier("keyboard-parakeet-use-mobile-data")
@@ -624,11 +624,11 @@ struct SpeechModelHomeCard: View {
 
     static let dismissedKey = "home.speechModelCard.dismissed"
 
-    static func isDismissed(_ defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)) -> Bool {
+    static func isDismissed(_ defaults: UserDefaults? = KeyboardBridge.sharedDefaults) -> Bool {
         defaults?.bool(forKey: dismissedKey) ?? false
     }
 
-    static func dismiss(_ defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)) {
+    static func dismiss(_ defaults: UserDefaults? = KeyboardBridge.sharedDefaults) {
         defaults?.set(true, forKey: dismissedKey)
     }
 
@@ -672,22 +672,22 @@ struct SpeechModelHomeCard: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 10) {
                 Image(systemName: "waveform")
-                    .font(.system(size: 15))
+                    .font(.body)
                     .foregroundStyle(HexTheme.textMuted)
                     .padding(.top, 1)
                 VStack(alignment: .leading, spacing: 3) {
                     Text("New: Hex's own speech model")
-                        .font(.system(size: 14, weight: .medium))
+                        .font(.callout.weight(.medium))
                         .foregroundStyle(HexTheme.textBase)
                     Text("English dictation, right in the keyboard.")
-                        .font(.system(size: 12))
+                        .font(.footnote)
                         .foregroundStyle(HexTheme.textMuted)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 4)
                 if !ready {
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.footnote.weight(.semibold))
                         .foregroundStyle(HexTheme.textMuted)
                         .frame(width: 28, height: 28)
                 }
@@ -697,7 +697,7 @@ struct SpeechModelHomeCard: View {
                         dismissed = true
                     } label: {
                         Image(systemName: "xmark")
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(.caption.weight(.semibold))
                             .foregroundStyle(HexTheme.textMuted)
                             .frame(width: 28, height: 28)
                             .contentShape(Rectangle())

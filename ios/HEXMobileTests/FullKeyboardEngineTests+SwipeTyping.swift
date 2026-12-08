@@ -4,15 +4,15 @@ import XCTest
 
 extension FullKeyboardEngineTests {
     /// Hex's vocabulary list reaches Swipe typing: a word no dictionary or model has
-    /// ("kubectl") is swiped once it's in the list.
+    /// ("zephyrterm") is swiped once it's in the list.
     func testSwipeTypesYourVocabularyWords() throws {
         let (before, beforePlane) = try swipeKeyboard()
-        swipe("kubectl", on: beforePlane)
-        XCTAssertNotEqual(before.text, "kubectl", "not a word Swipe typing knows")
+        swipe("zephyrterm", on: beforePlane)
+        XCTAssertNotEqual(before.text, "zephyrterm", "not a word Swipe typing knows")
         let (field, plane) = try swipeKeyboard()
-        plane.engine.autocorrect.setVocabulary(["kubectl"])
-        swipe("kubectl", on: plane)
-        XCTAssertEqual(field.text, "kubectl")
+        plane.engine.autocorrect.setVocabulary(["zephyrterm"])
+        swipe("zephyrterm", on: plane)
+        XCTAssertEqual(field.text, "zephyrterm")
     }
 
     /// Record typing logs: a word of someone's own in capitals took a swiped word's place.
@@ -75,7 +75,8 @@ extension FullKeyboardEngineTests {
 
     /// With the number row on, digits type straight from the letters page beside letters, and
     /// nothing corrects a word holding them: "12b", "9pm," and "0199" stay as typed, with
-    /// Spatial autocorrect reading the letters around them.
+    /// Spatial autocorrect reading the letters around them. On the 123 page the band types its
+    /// symbols ("+1").
     func testNumberRowTypesDigitsBesideLettersAndNothingCorrectsThem() throws {
         engine.showsNumberRow = true
         let model = try XCTUnwrap(TypingDecoderModel.bundled("en"))
@@ -87,12 +88,16 @@ extension FullKeyboardEngineTests {
         type("flat 12b at 9pm")
         XCTAssertEqual(engine.layout.layer, .letters, "the digits never leave the letters page")
         tap(.layerSwitch(.numbers))
-        XCTAssertTrue(engine.layout.keys.filter(\.isNumberRow).isEmpty, "the 123 page's row 1 is the digits")
+        XCTAssertEqual(engine.layout.keys.filter(\.isNumberRow).map(\.label), ["[", "]", "{", "}", "#", "%", "^", "*", "+", "="], "the 123 page's row 1 is the digits")
         tap(.character(","))
-        type(" call 555 0199")
-        XCTAssertEqual(target.text, "Flat 12b at 9pm, call 555 0199")
+        type(" call ")
+        tap(.layerSwitch(.numbers))
+        tap(.character("+"))
+        XCTAssertEqual(engine.layout.layer, .numbers, "a symbol from the band stays on the 123 page")
+        type("1 555 0199")
+        XCTAssertEqual(target.text, "Flat 12b at 9pm, call +1 555 0199")
         tap(.space)
-        XCTAssertEqual(target.text, "Flat 12b at 9pm, call 555 0199 ")
+        XCTAssertEqual(target.text, "Flat 12b at 9pm, call +1 555 0199 ")
         let keys = try XCTUnwrap(engine.autocorrect.decoderKeys)
         XCTAssertFalse(keys.centres.keys.contains { $0.isNumber }, "digits aren't in the decoder's letters")
     }
@@ -526,6 +531,444 @@ extension FullKeyboardEngineTests {
         swipe("hello", on: keys)
         XCTAssertEqual(sentence.text, "Great. thanks Hello", "shift still capitalises")
     }
+
+    /// A swipe that began low on row 2 and slid down onto the space bar is a space, not the
+    /// letters the path crossed.
+    func testASwipeDownFromRowTwoOntoSpaceTypesASpace() throws {
+        let (field, plane) = try swipeKeyboard()
+        let n = plane.engine.layout.key(.character("n"))!
+        let space = plane.engine.layout.key(.space)!
+        let start = CGPoint(x: n.frame.midX, y: n.frame.midY + 5)
+        let end = CGPoint(x: start.x, y: space.frame.maxY - 4)
+        plane.began(id: 50, sample: sample(start))
+        plane.moved(id: 50, sample: sample(end))
+        XCTAssertFalse(plane.swipe?.isSwiping == true, "retargets directly to space without flashing a swipe trail")
+        XCTAssertEqual(plane.engine.touches[50]?.key.kind, .space)
+        plane.ended(id: 50, sample: sample(end))
+        XCTAssertEqual(field.text, " ")
+    }
+
+    /// Settings › Labs › Dvorak punctuation: p's left neighbour on row 1 is `.`, so a swipe
+    /// to "past" crosses that key's hit frame before it has gone a key's pitch. A punctuation
+    /// mark under the finger is still a character key: the swipe keeps its stroke and promotes,
+    /// rather than being forgotten as a slide onto the space bar is.
+    func testASwipeAcrossDvorakPunctuationStillPromotes() throws {
+        engine.width = 402
+        engine.letterLayout = .dvorak
+        engine.dvorakPunctuation = true
+        XCTAssertTrue(engine.layout.hasDvorakPunctuationRow)
+        let plane = KeyboardKeyPlaneView(engine: engine)
+        plane.swipe = SwipeTyping(engine: engine, model: try XCTUnwrap(TypingDecoderModel.bundled("en")))
+
+        let p = try XCTUnwrap(engine.layout.key(.character("p")))
+        let period = try XCTUnwrap(engine.layout.key(.character(".")))
+        let cushion = FullKeyboardEngine.characterBorderCushion
+        let start = CGPoint(x: p.frame.midX, y: p.frame.midY)
+        let overPeriod = CGPoint(x: p.hitFrame.minX - cushion - 0.5, y: p.frame.midY)
+        XCTAssertTrue(period.hitFrame.contains(overPeriod))
+        XCTAssertLessThan(hypot(overPeriod.x - start.x, overPeriod.y - start.y), engine.layout.swipePitch,
+                          "the period crossing sits inside the first pitch")
+
+        plane.began(id: 50, sample: sample(start))
+        plane.moved(id: 50, sample: sample(overPeriod))
+        XCTAssertEqual(engine.touches[50]?.key.kind, .character("."), "the finger is over the period")
+        XCTAssertFalse(plane.swipe?.isSwiping == true, "not yet a key's pitch from p")
+
+        let tail = SwipePath.through("ast", keys: engine.swipeKeys)
+        for point in tail {
+            plane.moved(id: 50, sample: sample(point))
+        }
+        XCTAssertTrue(plane.swipe?.isSwiping == true, "the period did not forget the stroke")
+        plane.ended(id: 50, sample: sample(tail[tail.count - 1]))
+        XCTAssertEqual(target.text, "past")
+    }
+
+    /// A quick two-key roll over adjacent letters is not a swipe: it types the letter it began
+    /// on rather than a rare reading, while a common two-key word still swipes.
+    func testAShortMicroRollTypesItsStartingLetter() throws {
+        for (from, to) in [("j", "k"), ("r", "e")] {
+            let (field, plane) = try swipeKeyboard()
+            let first = plane.engine.layout.key(.character(from))!
+            let second = plane.engine.layout.key(.character(to))!
+            let start = CGPoint(x: first.frame.midX, y: first.frame.midY)
+            let direction: CGFloat = second.frame.midX >= first.frame.midX ? 1 : -1
+            let end = CGPoint(x: second.frame.midX + direction * 2, y: second.frame.midY)
+            let steps = 12
+            let points = (0...steps).map { index -> CGPoint in
+                let t = CGFloat(index) / CGFloat(steps)
+                return CGPoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t)
+            }
+            swipe(points: points, on: plane)
+            XCTAssertEqual(field.text, from, "a micro-roll is the key it landed on")
+        }
+    }
+
+    /// Common two-key words still swipe: their readings are prose, not a roll's junk.
+    func testCommonTwoKeyWordsStillSwipe() throws {
+        for word in ["we", "as", "ok"] {
+            let (field, plane) = try swipeKeyboard()
+            let first = plane.engine.layout.key(.character(String(word.first!)))!
+            let last = plane.engine.layout.key(.character(String(word.last!)))!
+            let start = CGPoint(x: first.frame.midX, y: first.frame.midY)
+            let end = CGPoint(x: last.frame.midX + 2, y: last.frame.midY)
+            let steps = 12
+            let points = (0...steps).map { index -> CGPoint in
+                let t = CGFloat(index) / CGFloat(steps)
+                return CGPoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t)
+            }
+            swipe(points: points, on: plane)
+            XCTAssertEqual(field.text, word, word)
+        }
+    }
+
+    func testMidWordMicroRollRescuesCommonTwoKeyWordsWithoutDoubleLoggingTapOffsets() throws {
+        let (field, plane) = try swipeKeyboard()
+        let journalDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hex-journal-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: journalDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: journalDir) }
+        let journalSettings = TypingJournalSettings(defaults: defaults)
+        journalSettings.isEnabled = true
+        let journal = TypingJournal(directory: journalDir, settings: journalSettings)
+        plane.engine.journal = journal
+
+        tap(.character("w"), on: plane, id: 1)
+        tap(.character("h"), on: plane, id: 2)
+        XCTAssertEqual(field.text, "wh")
+
+        let a = try XCTUnwrap(plane.engine.layout.key(.character("a")))
+        let s = try XCTUnwrap(plane.engine.layout.key(.character("s")))
+        let start = CGPoint(x: a.frame.midX, y: a.frame.midY)
+        // Roll 1.45 pitches across "a" -> "s" in 80 ms so even past the raised 1.35x mid-word
+        // promotion threshold, "as" (unigram cost ~5.0) is rescued back to a tap on "a".
+        let end = CGPoint(x: start.x + plane.engine.layout.swipePitch * 1.45, y: s.frame.midY)
+        let steps = 8
+        for i in 0...steps {
+            let frac = CGFloat(i) / CGFloat(steps)
+            let pt = CGPoint(x: start.x + (end.x - start.x) * frac, y: start.y + (end.y - start.y) * frac)
+            let t = 10.0 + 0.08 * Double(frac)
+            let s = TypingLogTouchSample(point: pt, timestamp: t)
+            if i == 0 {
+                plane.began(id: 3, sample: s)
+            } else if i < steps {
+                plane.moved(id: 3, sample: s)
+            } else {
+                plane.ended(id: 3, sample: s)
+            }
+        }
+        tap(.character("t"), on: plane, id: 4)
+        XCTAssertEqual(field.text, "what", "mid-word thumb roll across a->s must not inject ' as'")
+        XCTAssertEqual(journal.current.keys["a"]?.count, 1, "rescued swipe must not double-log tap offset")
+    }
+
+    func testClosingQuoteAfterSwipedWordAttachesWithoutInsertingSpace() throws {
+        let (field, plane) = try swipeKeyboard()
+        field.smartQuotesType = .yes
+        tap(.layerSwitch(.numbers), on: plane)
+        tap(.character("\""), on: plane)
+        tap(.layerSwitch(.letters), on: plane)
+        swipe("hello", on: plane)
+        tap(.layerSwitch(.numbers), on: plane)
+        tap(.character("\""), on: plane)
+        XCTAssertEqual(field.text, "\u{201C}hello\u{201D}", "closing quote attaches without space and curls closed")
+    }
+
+    /// A word of your own typed with taps has stood when the words after it are swiped
+    /// (`FullKeyboardEngine.ownWordEnded`): a swipe ends the word before it as a space does.
+    func testATappedOwnWordStandsWhenTheNextWordsAreSwiped() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("own-words-swipe-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (field, plane) = try swipeKeyboard()
+        plane.engine.journal = TypingJournal(directory: directory, settings: TypingJournalSettings(defaults: defaults))
+        plane.engine.autocorrect.decoder = TypingDecoder(model: try XCTUnwrap(TypingDecoderModel.bundled("en")))
+        for letter in "zorblatix" { tap(.character(String(letter)), on: plane) }
+        swipe("hello", on: plane)
+        XCTAssertEqual(field.text, "zorblatix hello")
+        XCTAssertEqual(plane.engine.stagedOwnWord?.word, "zorblatix", "ended by the swipe, as by a space")
+        XCTAssertNil(LearnedWordsStore(defaults: defaults).pendingCounts(for: "zorblatix"), "nothing was finished after it yet")
+        swipe("the", on: plane)
+        XCTAssertEqual(field.text, "zorblatix hello the")
+        XCTAssertEqual(LearnedWordsStore(defaults: defaults).pendingCounts(for: "zorblatix")?.sessions, 1)
+    }
+
+    func testSwipeBoundaryPrefetchSwitchOffParityAndSecureFieldGate() throws {
+        let model = try XCTUnwrap(TypingDecoderModel.bundled("en"))
+        let lm = SwipeTestLM()
+        let (offField, offPlane) = try swipeKeyboard()
+        offPlane.engine.letterOdds = model
+        let (onField, onPlane) = try swipeKeyboard()
+        onPlane.engine.letterOdds = model
+        onPlane.engine.autocorrect.typingLM = lm
+        onPlane.engine.configureForField()
+
+        // Word 0 and unloaded LM stay byte-identical to Smart context OFF.
+        for word in ["hello", "world", "the", "keyboard"] {
+            swipe(word, on: offPlane)
+            swipe(word, on: onPlane)
+        }
+        XCTAssertEqual(onField.text, offField.text, "unready LM matches OFF byte-identically")
+        XCTAssertEqual(lm.prefetchedKeys.suffix(4), ["hello", "hello world", "hello world the", "hello world the keyboard"])
+
+        // Picking a strip alternative re-prefetches the updated boundary right away.
+        let alt = try XCTUnwrap(onPlane.engine.suggestions.first { $0.kind == .swiped })
+        onPlane.engine.acceptSuggestion(alt)
+        XCTAssertEqual(lm.prefetchedKeys.last, "hello world the \(alt.replacement)")
+
+        // Deleting a swiped word then beginning a new swipe re-prefetches during the stroke.
+        tap(.delete, on: onPlane)
+        lm.prefetchedKeys.removeAll()
+        swipe("keyboard", on: onPlane, lift: false)
+        XCTAssertEqual(lm.prefetchedKeys.last, "hello world the")
+        onPlane.cancelled(id: 50, sample: sample(.zero))
+
+        // Word-0 empty context never uses a neural snapshot even if one exists.
+        let (w0Field, w0Plane) = try swipeKeyboard()
+        w0Plane.engine.letterOdds = model
+        lm.oddsByKey[""] = ["marry": -0.5]
+        w0Plane.engine.autocorrect.typingLM = lm
+        w0Plane.engine.configureForField()
+        XCTAssertNil(w0Plane.engine.swipeNeuralSnapshot(leftContext: ""))
+        swipe("hello", on: w0Plane)
+        XCTAssertEqual(w0Field.text, "hello")
+
+        // Secure fields clear prefetch and never hand text to the neural model.
+        let secureField = FixtureTextTarget()
+        secureField.isSecureTextEntry = true
+        let (_, securePlane) = try swipeKeyboard(target: secureField)
+        securePlane.engine.letterOdds = model
+        lm.prefetchedKeys.removeAll()
+        lm.clearedCount = 0
+        securePlane.engine.autocorrect.typingLM = lm
+        securePlane.engine.configureForField()
+        swipe("secret", on: securePlane)
+        XCTAssertTrue(lm.prefetchedKeys.isEmpty, "secure field never prefetches")
+        XCTAssertNil(securePlane.engine.swipeNeuralSnapshot(leftContext: "secret "))
+    }
+
+    func testSwipeNeuralRankingCaseSensitiveProperNounsAndPreviewMatch() throws {
+        let model = try XCTUnwrap(TypingDecoderModel.bundled("en"))
+        let lm = SwipeTestLM()
+        // Case-sensitive proper noun "Mary" wins after "talk to", while "marry" stays after "want to".
+        lm.oddsByKey["talk to"] = ["Mary": -2.5]
+        lm.oddsByKey["want to"] = ["Mary": -15.0, "may": -15.0]
+        let (field, plane) = try swipeKeyboard("talk to")
+        field.autocapitalizationType = .sentences
+        plane.engine.letterOdds = model
+        plane.engine.autocorrect.typingLM = lm
+        plane.engine.configureForField()
+        plane.engine.refreshAutoCapitalization()
+        lm.prefetchBoundary(leftContext: "talk to ")
+        swipe("mary", on: plane)
+        XCTAssertEqual(field.text, "talk to Mary", "case-sensitive neural odds flip 'marry' -> 'Mary'")
+
+        let (field2, plane2) = try swipeKeyboard("want to")
+        field2.autocapitalizationType = .sentences
+        plane2.engine.letterOdds = model
+        plane2.engine.autocorrect.typingLM = lm
+        plane2.engine.configureForField()
+        plane2.engine.refreshAutoCapitalization()
+        lm.prefetchBoundary(leftContext: "want to ")
+        swipe("marry", on: plane2)
+        XCTAssertEqual(field2.text, "want to marry", "low P(Mary | want to) keeps 'marry'")
+
+        // Preview uses the same snapshot lookup.
+        let cands = try XCTUnwrap(plane.swipe?.decoder.decode(SwipePath.through("mary", keys: plane.engine.swipeKeys), keys: plane.engine.swipeKeys, previous: "to", limit: 8))
+        let snap = try XCTUnwrap(plane.engine.swipeNeuralSnapshot(leftContext: "talk to "))
+        XCTAssertEqual(plane.swipe?.ranked(cands, snapshot: snap).first, "mary")
+    }
+
+    func testSwipeRetroactiveNeuralRepairUndoSuppressionStripPickAndRetries() throws {
+        let model = try XCTUnwrap(TypingDecoderModel.bundled("en"))
+        let lm = SwipeTestLM()
+        let (field, plane) = try swipeKeyboard("want to")
+        field.autocapitalizationType = .sentences
+        field.documentIdentifier = UUID()
+        plane.engine.letterOdds = model
+        plane.engine.autocorrect.decoder = TypingDecoder(model: model)
+        plane.engine.autocorrect.typingLM = lm
+        plane.engine.configureForField()
+        plane.engine.refreshAutoCapitalization()
+
+        // Swipe t-1 as "Mary" (auto-cap proper noun, NOT shifted), then swipe "you" -> repairs to "marry".
+        lm.oddsByKey["want to"] = ["Mary": -1.5]
+        lm.clauseScores = ["Mary": -14.0, "marry": -5.0]
+        swipe("mary", on: plane)
+        XCTAssertEqual(field.text, "want to Mary")
+        swipe("you", on: plane)
+        XCTAssertEqual(field.text, "want to marry you", "retroactive repair fixes unshifted auto-cap swipe t-1")
+        XCTAssertNotNil(plane.engine.activeRetroactiveUndo, "undo unit is intact for strip & Backspace")
+
+        // 1-tap Backspace undoes retroactive repair and suppresses ("Mary", "marry") in session.
+        tap(.delete, on: plane)
+        XCTAssertEqual(field.text, "want to Mary you")
+        XCTAssertTrue(plane.engine.retroactiveRepair.isSuppressed(wrong: "Mary", right: "marry"))
+        // Tapping a letter next still inserts the swipe's pending space after "you".
+        tap(.character("r"), on: plane)
+        XCTAssertEqual(field.text, "want to Mary you r")
+
+        // Explicit strip pick is never retroactively overwritten.
+        let (f2, p2) = try swipeKeyboard("want to")
+        f2.documentIdentifier = UUID()
+        p2.engine.letterOdds = model
+        p2.engine.autocorrect.decoder = TypingDecoder(model: model)
+        p2.engine.autocorrect.typingLM = lm
+        p2.engine.configureForField()
+        swipe("mary", on: p2)
+        if let pick = p2.engine.suggestions.first(where: { $0.kind == .swiped }) {
+            let chosen = pick.replacement
+            p2.engine.acceptSuggestion(pick)
+            XCTAssertTrue(p2.engine.swipedWord?.repairCandidates.isEmpty == true, "strip pick clears repair candidates")
+            var scores = ["mary": -1.0, "marry": -1.0, "may": -1.0]; scores[chosen] = -20.0; lm.clauseScores = scores
+            swipe("now", on: p2)
+            XCTAssertEqual(f2.text, "want to \(chosen) now")
+        }
+
+        // Swipe t-1 ("were") -> tap t ("going") + Space repairs "were" -> "we're".
+        let (f3, p3) = try swipeKeyboard("know")
+        f3.documentIdentifier = UUID()
+        let lm3 = SwipeTestLM()
+        lm3.oddsByKey["know"] = ["were": -1.5]
+        lm3.clauseScores = ["were": -13.0, "we're": -5.0]
+        p3.engine.letterOdds = model
+        p3.engine.autocorrect.decoder = TypingDecoder(model: model)
+        p3.engine.autocorrect.typingLM = lm3
+        p3.engine.configureForField()
+        swipe("were", on: p3)
+        XCTAssertEqual(f3.text, "know were")
+        for ch in "going" { tap(.character(String(ch)), on: p3) }
+        tap(.space, on: p3)
+        XCTAssertEqual(f3.text, "know we're going ")
+
+        // SwipeRetries still demotes deleted readings and excludes them from repair candidates.
+        let (f4, p4) = try swipeKeyboard("so")
+        f4.documentIdentifier = UUID()
+        let lm4 = SwipeTestLM()
+        p4.engine.letterOdds = model
+        p4.engine.autocorrect.typingLM = lm4
+        p4.engine.configureForField()
+        let firstSwipeKey = try XCTUnwrap(p4.engine.layout.key(.character("t")))
+        func fakeSwipe(_ readings: [String]) {
+            p4.engine.touchBegan(id: 94, at: CGPoint(x: firstSwipeKey.frame.midX, y: firstSwipeKey.frame.midY))
+            p4.engine.beginSwipe(touchID: 94)
+            let cands = readings.enumerated().map { SwipeDecoder.Candidate(text: $1, cost: Double($0), geo: Double($0), lm: 5, lmWeight: 1.45) }
+            p4.engine.endSwipe(typing: readings, points: 10, decodeTime: 0.001, scoredCandidates: cands)
+        }
+        fakeSwipe(["two", "yep", "tip"])
+        XCTAssertEqual(f4.text, "so two")
+        tap(.delete, on: p4)
+        fakeSwipe(["two", "yep", "tip"])
+        XCTAssertEqual(f4.text, "so yep")
+        XCTAssertFalse(p4.engine.swipedWord?.repairCandidates.contains { $0.word.lowercased() == "two" } == true)
+    }
+
+    func testSwipeProperNounsCapitalizeWithAutoCapAndLondon() throws {
+        let model = try XCTUnwrap(TypingDecoderModel.bundled("en"))
+        let (field, plane) = try swipeKeyboard("see you on")
+        field.autocapitalizationType = .sentences
+        plane.engine.letterOdds = model
+        plane.engine.autocorrect.decoder = TypingDecoder(model: model)
+        plane.engine.refreshAutoCapitalization()
+        swipe("monday", on: plane)
+        XCTAssertEqual(field.text, "see you on Monday")
+
+        let checks: [(prefix: String, word: String, expected: String)] = [
+            ("meeting on", "tuesday", "Tuesday"),
+            ("in", "january", "January"),
+            ("in", "february", "February"),
+            ("in", "december", "December"),
+            ("flying to", "thailand", "Thailand"),
+            ("trip to", "london", "London"),
+            ("trip to", "paris", "Paris"),
+            ("trip to", "toronto", "Toronto"),
+            ("trip to", "tokyo", "Tokyo"),
+            ("my", "iphone", "iPhone"),
+            ("open", "chatgpt", "ChatGPT"),
+        ]
+        for check in checks {
+            let (f, p) = try swipeKeyboard(check.prefix)
+            f.autocapitalizationType = .sentences
+            p.engine.letterOdds = model
+            p.engine.autocorrect.decoder = TypingDecoder(model: model)
+            p.engine.refreshAutoCapitalization()
+            swipe(check.word, on: p)
+            XCTAssertEqual(f.text, "\(check.prefix) \(check.expected)", check.word)
+        }
+
+        // B646 check: typed "london" capitalises with both Spatial ON and OFF on space and period.
+        for spatial in [true, false] {
+            let (f, p) = try swipeKeyboard("such as: ")
+            f.autocapitalizationType = .sentences
+            p.engine.letterOdds = model
+            p.engine.autocorrect.decoder = spatial ? TypingDecoder(model: model) : nil
+            for ch in "london" { tap(.character(String(ch)), on: p) }
+            tap(.layerSwitch(.numbers), on: p)
+            tap(.character("."), on: p)
+            XCTAssertEqual(f.text, "such as: London.", "spatial=\(spatial)")
+        }
+    }
+
+    /// Bellhop B286: closing quotes and punctuation right after a swiped word attach without an
+    /// extra space, including after an earlier inch mark (`5"`) and accent-picked curly quotes.
+    func testClosingQuotesAndMarksAfterSwipedWordAttachWithoutSpace() throws {
+        let (field, plane) = try swipeKeyboard("When swiping after opening a quote like this, ")
+        field.smartQuotesType = .yes
+        tap(.layerSwitch(.numbers), on: plane)
+        tap(.character("\""), on: plane)
+        tap(.layerSwitch(.letters), on: plane)
+        for w in ["an", "extra", "space", "quote"] { swipe(w, on: plane) }
+        tap(.layerSwitch(.numbers), on: plane)
+        tap(.character("\""), on: plane)
+        XCTAssertEqual(field.text, "When swiping after opening a quote like this, \u{201C}an extra space quote\u{201D}")
+
+        // After closing the quote, another swipe adds a space, and a new quote opens with a space.
+        tap(.layerSwitch(.letters), on: plane)
+        swipe("next", on: plane)
+        tap(.layerSwitch(.numbers), on: plane)
+        tap(.character("\""), on: plane)
+        XCTAssertTrue(field.text.hasSuffix("\u{201D} next \u{201C}"), "got: \(field.text)")
+
+        // Inch mark before an opening quote must not flip quote parity.
+        let (inchField, inchPlane) = try swipeKeyboard("5\" tall, \u{201C}")
+        inchField.smartQuotesType = .yes
+        swipe("hello", on: inchPlane)
+        tap(.layerSwitch(.numbers), on: inchPlane)
+        tap(.character("\""), on: inchPlane)
+        XCTAssertEqual(inchField.text, "5\" tall, \u{201C}hello\u{201D}")
+
+        // Direct attachment check for closing curly quote, guillemets, brackets, and clause marks.
+        for mark: Character in ["\u{201D}", "\u{2019}", "»", "›", ")", "]", ".", ",", "!", "?", ";", ":"] {
+            XCTAssertTrue(FullKeyboardEngine.attachesAfterWord(mark, before: "hello"), "mark \(mark) must attach")
+        }
+    }
+}
+
+private final class SwipeTestLM: TypingLMScoring, @unchecked Sendable {
+    var prefetchedKeys: [String] = []
+    var clearedCount = 0
+    var oddsByKey: [String: [String: Double]] = [:]
+    var clauseScores: [String: Double]?
+
+    func prefetchBoundary(leftContext: String) {
+        let key = TypingLMContext.key(leftContext)
+        if !key.isEmpty, prefetchedKeys.last != key { prefetchedKeys.append(key) }
+    }
+
+    func snapshot(leftContext: String) -> TypingLMSnapshot? {
+        let key = TypingLMContext.key(leftContext)
+        guard !key.isEmpty, let table = oddsByKey[key] else { return nil }
+        return TypingLMSnapshot(contextKey: key, prefetchMS: 1.5) { word, _ in table[word] }
+    }
+
+    func scoreClause(
+        left: String, candidates: [String], right: String,
+        completion: @escaping @MainActor @Sendable ([String: Double]?) -> Void
+    ) {
+        let scores = clauseScores
+        MainActor.assumeIsolated { completion(scores) }
+    }
+
+    func clearPrefetch() { clearedCount += 1 }
 }
 
 /// A host whose proxy keeps reporting `stale` until it is cleared, as one that has not caught

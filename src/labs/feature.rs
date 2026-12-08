@@ -129,8 +129,10 @@ macro_rules! define_features {
             /// (in addition to `Lock::Labs`, which locks every Labs feature).
             pub const fn lock(self) -> Option<crate::policy::Lock> {
                 match self {
-                    Self::Meetings => Some(crate::policy::Lock::Meetings),
                     Self::VoicePrompt => Some(crate::policy::Lock::OpenCodeProcessing),
+                    _ if matches!(self.group(), Group::Meetings) => {
+                        Some(crate::policy::Lock::Meetings)
+                    }
                     _ if matches!(self.group(), Group::Annotate) => {
                         Some(crate::policy::Lock::Annotate)
                     }
@@ -142,16 +144,11 @@ macro_rules! define_features {
 }
 
 define_features! {
-    Meetings => app(meetings.enabled), "meetings", Meetings, Everyone, EVERY, 20261030;
     VoiceFilter => app(experimental.hex_microphone), "voice-filter", Dictation, Dev, MACOS_LINUX, 20261030;
-    Playground => labs(playground), "playground", Dictation, Dev, EVERY, 20261030;
     LiveText => labs(live_text), "live-text", Dictation, Everyone, EVERY, 20261030;
     FasterLiveText => labs(faster_live_text), "faster-live-text", Dictation, Everyone, EVERY, 20261120;
     FailureNotices => labs(failure_notices), "failure-notices", Dictation, Everyone, EVERY, 20261107;
     LiveTyping => labs(live_typing), "live-typing", Dictation, Everyone, LINUX, 20261107;
-    LiveChapters => labs(live_chapters), "live-chapters", Meetings, Everyone, EVERY, 20261030;
-    ScreenVocabulary => labs(screen_vocabulary), "screen-vocabulary", Dictation, Everyone, MACOS, 20261112;
-    LearnFromCorrections => labs(learn_from_corrections), "learn-from-corrections", Dictation, Everyone, MACOS, 20261121;
     TerminalPaste => app(paste_with_shift), "terminal-paste", Output, Everyone, WINDOWS, 20261030;
     KeyboardModelSwitching => app(keyboard_model_switching.enabled), "keyboard-model-switching", Models, Everyone, EVERY, 20261030;
     ModelSwitchShortcut => labs(model_switch_shortcut), "model-switch-shortcut", Models, Everyone, EVERY, 20261124;
@@ -167,6 +164,7 @@ define_features! {
     FillerWords => labs(filler_words), "filler-words", Output, Everyone, EVERY, 20261031;
     CleanUpWithAppleIntelligence => labs(clean_up_with_apple_intelligence), "clean-up-apple-intelligence", Output, Everyone, MACOS, 20261113;
     NeutralVoice => labs(neutral_voice), "neutral-voice", Output, Everyone, MACOS, 20261120;
+    PromptRewrite => labs(prompt_rewrite), "prompt-rewrite", Output, Everyone, MACOS, 20261130;
     SecondDictationShortcut => labs(second_dictation_shortcut), "second-dictation-shortcut", Shortcuts, Everyone, EVERY, 20261031;
     TerminalPasteShortcut => labs(terminal_paste_shortcut), "terminal-paste-shortcut", Shortcuts, Everyone, WINDOWS_LINUX, 20261108;
     SmartSpacing => labs(smart_spacing), "smart-spacing", Output, Everyone, MACOS, 20261031;
@@ -197,10 +195,21 @@ define_features! {
     GnomeMeetingCapsules => labs(gnome_meeting_capsules), "gnome-meeting-capsules", Meetings, Everyone, LINUX, 20261104;
     GnomeAnnotate => labs(gnome_annotate), "gnome-annotate", Annotate, Everyone, LINUX, 20261108;
     AnnotatePointerScreen => labs(annotate_pointer_screen), "annotate-pointer-screen", Annotate, Everyone, LINUX, 20261120;
-    Screenshots => labs(screenshots), "screenshots", Annotate, Everyone, MACOS, 20261104;
+    Screenshots => labs(screenshots), "screenshots", Annotate, Everyone, MACOS, 20261104, extra: [
+        "screenshots.hotkey",
+        "screenshots.record_hotkey",
+        "screenshots.folder",
+        "screenshots.scale_to_1x",
+        "screenshots.max_resolution",
+        "screenshots.frame_rate",
+        "screenshots.quality",
+        "screenshots.export_size",
+        "screenshots.export_folder",
+        "screenshots.record_kind",
+        "screenshots.record_microphone",
+        "screenshots.record_system_audio"
+    ];
     AnnotateReplay => labs(annotate_replay), "annotate-replay", Annotate, Everyone, MACOS, 20261104, extra: ["capture.replay_hotkey"];
-    MeetingImport => labs(meeting_import), "meeting-import", Meetings, Everyone, MACOS, 20261106;
-    TranscriptEdits => labs(transcript_edits), "transcript-edits", Meetings, Everyone, EVERY, 20261123;
     CapsLockDictation => labs(caps_lock_dictation), "caps-lock-dictation", Shortcuts, Everyone, MACOS, 20261107, extra: ["labs.caps_lock_light"];
     OpenCodeInWsl => labs(opencode_in_wsl), "opencode-in-wsl", Output, Everyone, WINDOWS, 20261108;
     ApiProcessing => labs(api_processing), "api-processing", Output, Everyone, EVERY, 20261109;
@@ -219,12 +228,17 @@ define_features! {
     StopPhrase => labs(stop_phrase), "stop-phrase", Dictation, Everyone, EVERY, 20261116, extra: ["labs.stop_phrase_text"];
     HoldThroughKeys => labs(hold_through_keys), "hold-through-keys", Shortcuts, Everyone, MACOS_WINDOWS, 20261116;
     ModesEditor => labs(modes_editor), "modes-editor", Output, Everyone, EVERY, 20261118;
+    SkipShortRewrites => labs(skip_short_rewrites), "skip-short-rewrites", Output, Everyone, EVERY, 20261201;
     DropTranscribe => labs(drop_transcribe), "drop-transcribe", Models, Everyone, EVERY, 20261113;
     PasteLastPicker => labs(paste_last_picker), "paste-last-picker", History, Dev, MACOS, 20261119;
     VocabularyFiles => labs(vocabulary_files), "vocabulary-files", Dictation, Everyone, EVERY, 20261120;
     VocabularyMenu => labs(vocabulary_menu), "vocabulary-menu", Dictation, Everyone, MACOS, 20261123;
     AnnotateAgentTools => labs(annotate_agent_tools), "annotate-agent-tools", Annotate, Everyone, EVERY, 20261121;
     AnnotateAgentInstall => labs(annotate_agent_install), "annotate-agent-install", Annotate, Everyone, EVERY, 20261121;
+    AnnotateShortcutPastes => labs(annotate_shortcut_pastes), "annotate-shortcut-pastes", Annotate, Everyone, MACOS, 20261128;
+    AnnotateLastSession => labs(annotate_last_session), "annotate-last-session", Annotate, Everyone, EVERY, 20261128;
+    AnnotateRepeatSend => labs(annotate_repeat_send), "annotate-repeat-send", Annotate, Everyone, EVERY, 20261128;
+    AnnotateArrowSuggestions => labs(annotate_arrow_suggestions), "annotate-arrow-suggestions", Annotate, Everyone, MACOS, 20261128;
     Signature => labs(signature), "signature", Output, Everyone, EVERY, 20261121, extra: ["labs.signature_text"];
     DictationStyle => labs(dictation_style), "dictation-style", Output, Everyone, EVERY, 20261122, extra: ["labs.dictation_style_choice"];
     HudHeight => labs(hud_height), "hud-height", Dictation, Everyone, MACOS, 20261122, extra: ["labs.hud_bottom_gap"];
@@ -235,8 +249,24 @@ define_features! {
     MeetingMicrophoneMute => labs(meeting_microphone_mute), "meeting-microphone-mute", Meetings, Everyone, MACOS, 20261124;
     MeetingIndicatorDisplay => labs(meeting_indicator_display), "meeting-indicator-display", Meetings, Everyone, MACOS_WINDOWS, 20261124;
     MeetingAudioSource => labs(meeting_audio_source), "meeting-audio-source", Meetings, Everyone, EVERY, 20261124, extra: ["labs.meeting_audio_source_choice"];
+    MeetingApiStatus => labs(meeting_api_status), "meeting-api-status", Meetings, Everyone, EVERY, 20261204;
     ConfirmLongCancels => labs(confirm_long_cancels), "confirm-long-cancels", Dictation, Everyone, EVERY, 20261125;
     MiddleMouseDictation => labs(middle_mouse_dictation), "middle-mouse-dictation", Shortcuts, Everyone, MACOS, 20261125;
+    ScreenshotAutoClose => labs(screenshot_auto_close), "screenshot-auto-close", Annotate, Everyone, MACOS, 20261130;
+    HideMeetingMenuBarTimer => labs(hide_meeting_menu_bar_timer), "hide-meeting-menu-bar-timer", Meetings, Everyone, MACOS, 20261130;
+    DictationMenu => labs(dictation_menu), "dictation-menu", Shortcuts, Everyone, MACOS, 20261130;
+    LiquidGlassHud => labs(liquid_glass_hud), "liquid-glass-hud", Dictation, Everyone, MACOS, 20261130;
+    VoiceRemote => labs(voice_remote), "voice-remote", Dictation, Dev, MACOS, 20261201;
+    MeetingRadar => labs(meeting_radar), "meeting-radar", Meetings, Dev, MACOS, 20261201, extra: ["labs.meeting_radar_terms"];
+    MeetingShortcut => labs(meeting_shortcut), "meeting-shortcut", Meetings, Everyone, EVERY, 20261202, extra: ["meetings.hotkey"];
+    UnifiedCapture => labs(unified_capture), "unified-capture", Annotate, Everyone, MACOS, 20261202;
+    ClassicIndicator => labs(classic_indicator), "classic-indicator", Dictation, Everyone, EVERY, 20261202;
+    RiseAndFallSounds => labs(rise_and_fall_sounds), "rise-and-fall-sounds", Dictation, Everyone, EVERY, 20261204;
+    MeetAppSpeakerNames => labs(meet_app_speaker_names), "meet-app-speaker-names", Meetings, Everyone, WINDOWS, 20261203;
+    KeepBluetoothMicWarm => labs(keep_bluetooth_mic_warm), "keep-bluetooth-mic-warm", Dictation, Everyone, MACOS, 20261203;
+    AirPodsDirectCapture => labs(airpods_direct_capture), "airpods-direct-capture", Dictation, Everyone, LINUX, 20261203;
+    AirpodsStereo => labs(airpods_stereo), "airpods-stereo", Dictation, Everyone, MACOS, 20261204;
+    MeetingLifecycleEvents => labs(meeting_lifecycle_events), "meeting-lifecycle-events", Meetings, Everyone, EVERY, 20261204;
 }
 
 impl Feature {

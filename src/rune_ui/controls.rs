@@ -21,6 +21,10 @@ use super::Ui;
 pub(super) const DESCRIPTION: TextStyle = TextStyle::new(12.0, 440.0).lh(16.0);
 /// User-content detail titles (such as a meeting's name) and headline stat numbers.
 pub(super) const DISPLAY: TextStyle = TextStyle::new(18.0, 600.0).lh(24.0);
+/// A document's title where it leads its own column at full width: a
+/// meeting's name over its summary and transcript. Above [`DISPLAY`], and
+/// tracked in a touch as large type wants.
+pub(super) const HEADLINE: TextStyle = TextStyle::new(22.0, 600.0).lh(28.0).tracking(-0.3);
 const SELECT_WIDTH: f32 = 220.0;
 /// A select whose rows carry a description: wide enough for a full choice
 /// name beside the hint under it, which takes whatever is left.
@@ -34,18 +38,18 @@ pub(super) const DEVICE_SELECT_WIDTH: f32 = 320.0;
 const COPY_MIN_WIDTH: f32 = 100.0;
 
 /// A settings page's and split pane's measurements: raised cards of rows under
-/// muted labels. The title, section labels, and row text share the gutter;
-/// cards hang outward by `row_px` on both sides, so row controls end where the
-/// title bar's actions do.
+/// muted labels. The title, section labels, cards, and fields share one edge
+/// ([`Metrics::edge`]) on each side, where the title bar's actions end too;
+/// row text sits `row_px` inside its card, on the gutter.
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
 pub(super) struct Metrics {
-    /// The page's text edge: the title's, section labels', and rows'.
+    /// The text edge inside cards: a row's icon, text, and control.
     pub(super) gutter: f32,
     pub(super) section_gap: f32,
     /// From a section label to its card.
     pub(super) label_gap: f32,
-    /// A row's text inset inside its card, and how far cards hang past the
+    /// A row's text inset inside its card: from the page's edge to the
     /// gutter.
     pub(super) row_px: f32,
     pub(super) row_h: f32,
@@ -70,6 +74,8 @@ pub(super) struct Metrics {
     pub(super) fact_label_w: f32,
     /// Centred empty-state and option copy width.
     pub(super) copy_w: f32,
+    /// The Meetings setup column: its header, card, and action.
+    pub(super) setup_w: f32,
 }
 
 pub(super) const METRICS: Metrics = Metrics {
@@ -89,10 +95,12 @@ pub(super) const METRICS: Metrics = Metrics {
     detail_pad: 24.0,
     fact_label_w: 120.0,
     copy_w: 280.0,
+    setup_w: 480.0,
 };
 
-/// Standard modal sheet widths. A modal is a small page and reuses the page's
-/// rails: card edge at `gutter - row_px` (16), title and footer on `gutter` (32).
+/// Standard modal sheet widths. A modal keeps its title, labels, and footer
+/// on its rows' text rail: card edge at `gutter - row_px` (16), title, labels,
+/// and footer on `gutter` (32).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ModalWidth {
     /// Sounds, Dictation stats.
@@ -154,12 +162,14 @@ pub(crate) const CAPSULE: Capsule = Capsule {
     window_inset: 4.0,
     chip_inset: 4.0,
     row_inset: 6.0,
-    button_inset: 8.0,
+    // One 6 pt inset for rows, buttons and the ✕ box: every inner shape
+    // rounds 8 pt (14 − 6), the capsules' one concentric rule.
+    button_inset: 6.0,
     row_px: 10.0,
     icon: 16.0,
     icon_gap: 8.0,
     header_h: 36.0,
-    row_h: 44.0,
+    row_h: 32.0,
     row_gap: 2.0,
     island_h: 40.0,
     banner_h: 44.0,
@@ -186,21 +196,27 @@ impl Capsule {
 // The concentric radius table, checked at compile time.
 const _: () = assert!(CAPSULE.inner(CAPSULE.chip_inset) == 10.0); // radius.xl
 const _: () = assert!(CAPSULE.inner(CAPSULE.row_inset) == 8.0); // radius.lg
-const _: () = assert!(CAPSULE.inner(CAPSULE.button_inset) == 6.0); // radius.md
+const _: () = assert!(CAPSULE.inner(CAPSULE.button_inset) == 8.0); // radius.lg
 const _: () = assert!(CAPSULE.text_rail() == METRICS.row_px);
 
-/// A settings page's column of sections: cards hang `row_px` past the
-/// gutter, so their rows' text lands on it.
-pub(super) fn page(key: &str) -> El {
-    col()
-        .key(key)
-        .px(METRICS.gutter - METRICS.row_px)
-        .gap(METRICS.section_gap)
+impl Metrics {
+    /// The page's edge: where the pane title, section labels, cards, and
+    /// fields start, and where the header's actions end.
+    pub(super) const fn edge(self) -> f32 {
+        self.gutter - self.row_px
+    }
 }
 
-/// A page of free-standing content with no cards, on the gutter itself.
+/// A settings page's column of sections, on the page's edge: labels and
+/// cards start on it, and rows' text sits `row_px` inside.
+pub(super) fn page(key: &str) -> El {
+    col().key(key).px(METRICS.edge()).gap(METRICS.section_gap)
+}
+
+/// A page of free-standing content with no cards, on the page's edge as
+/// the title is.
 pub(super) fn bare_page(key: &str) -> El {
-    col().key(key).px(METRICS.gutter).gap(METRICS.section_gap)
+    col().key(key).px(METRICS.edge()).gap(METRICS.section_gap)
 }
 
 /// Everything a control needs to paint itself.
@@ -328,20 +344,42 @@ pub(super) fn section(p: Paint, key: &str, title: &str, rows: Vec<impl Into<Card
     col()
         .key(key)
         .gap(METRICS.label_gap)
-        .child(p.section_label(title).mx(METRICS.row_px))
+        .child(p.section_label(title))
         .child(card(p, "card", rows))
 }
 
-/// A [`section`] with a control on its label's line (Advanced, Add). The
+/// A [`section`] with a control on its label's line (a status, Add). The
 /// line keeps the label's height, so a taller control overhangs it rather
-/// than pushing the card down, and the control ends where the rows'
-/// controls do.
+/// than pushing the card down, and the control ends on the card's edge.
 pub(super) fn section_with(
     p: Paint,
     key: &str,
     title: &str,
     accessory: El,
     rows: Vec<impl Into<CardRow>>,
+) -> El {
+    section_line(p, key, title, accessory, rows, 0.0)
+}
+
+/// A [`section_with`] in a modal, whose label line sits on the modal's text
+/// rail, under its title.
+pub(super) fn modal_section_with(
+    p: Paint,
+    key: &str,
+    title: &str,
+    accessory: El,
+    rows: Vec<impl Into<CardRow>>,
+) -> El {
+    section_line(p, key, title, accessory, rows, METRICS.row_px)
+}
+
+fn section_line(
+    p: Paint,
+    key: &str,
+    title: &str,
+    accessory: El,
+    rows: Vec<impl Into<CardRow>>,
+    inset: f32,
 ) -> El {
     col()
         .key(key)
@@ -350,7 +388,7 @@ pub(super) fn section_with(
             row()
                 .key("header-row")
                 .h(SECTION_LABEL_LINE)
-                .mx(METRICS.row_px)
+                .mx(inset)
                 .gap(8.0)
                 .center_y()
                 .child(p.section_label(title).grow(1.0))
@@ -475,54 +513,32 @@ pub(super) fn nested(row: El) -> El {
     row.pl(METRICS.row_px + METRICS.icon_lead)
 }
 
-/// One numbered step of a how-to card: the number, the title with the
-/// step's keys beside it when it has any, and the description under them.
+/// One numbered step of a how-to card: the number in its badge, the title,
+/// and the description under it, on a described row's rails.
 #[cfg(hex_capture)]
-pub(super) fn step_row(
-    p: Paint,
-    key: &str,
-    number: usize,
-    title: &str,
-    keys: Option<El>,
-    description: &str,
-) -> El {
-    // As tall as a keycaps tray, so a step with keys lines up with one
-    // without.
-    const LINE: f32 = 28.0;
-    // A fixed width, so every step's copy starts at the same x.
-    let number = row().key("number").w(16.0).h(LINE).center_y().child(
-        text(number.to_string())
-            .font(p.k.ty.ui)
-            .color(p.faint())
-            .a11y_hidden(),
-    );
-    let heading = row()
-        .key("title")
-        .min_h(LINE)
-        .gap(8.0)
-        .center_y()
-        .child(
-            text(title)
-                .key("label")
-                .font(p.k.ty.ui)
-                .color(p.text())
-                .a11y_hidden(),
-        )
-        .children(keys);
+pub(super) fn step_row(p: Paint, key: &str, number: usize, title: &str, description: &str) -> El {
+    use super::lists::{lead_mark, step_badge};
     let step = row()
         .key(key)
+        .min_h(METRICS.row_h_described)
         .px(METRICS.row_px)
         .py(8.0)
-        .gap(8.0)
-        .items_start()
+        .center_y()
         .label(title)
-        .child(number)
+        .child(lead_mark(step_badge(p, number)))
         .child(
             col()
                 .key("copy")
                 .grow(1.0)
                 .shrink()
-                .child(heading)
+                .gap(2.0)
+                .child(
+                    text(title)
+                        .key("label")
+                        .font(p.k.ty.ui)
+                        .color(p.text())
+                        .a11y_hidden(),
+                )
                 .child(described_copy(description, p.muted())),
         );
     described(step, Some(description.to_string()))
@@ -595,11 +611,11 @@ pub(super) fn icon_described_row(
     )
 }
 
-/// A [`select`]'s field showing its one choice, disabled.
+/// A [`select`] showing its one choice, disabled: the value as a select
+/// draws it, so a fixed choice sits level with the ones beside it.
 pub(super) fn fixed_select(p: Paint, key: &str, name: &str, label: &str) -> El {
     Select::new::<&str>(format!("{key}-field"), &[])
-        .appearance(SelectAppearance::Field)
-        .width(SELECT_WIDTH)
+        .appearance(SelectAppearance::Inline)
         .current(Some(label))
         .disabled(true)
         .trigger(p.k)
@@ -676,7 +692,8 @@ pub(super) fn copy_row_tagged(
     compact: bool,
 ) -> El {
     let m = METRICS;
-    let height = if description.is_some() && !compact {
+    let described = description.is_some();
+    let height = if described && !compact {
         m.row_h_described
     } else {
         m.row_h
@@ -719,20 +736,26 @@ pub(super) fn copy_row_tagged(
         .label(title)
         .child(match glyph {
             None => copy,
-            Some(glyph) => row()
-                .key("lead")
-                .w(COPY_MIN_WIDTH + METRICS.icon_lead)
-                .min_w(COPY_MIN_WIDTH + METRICS.icon_lead)
-                .grow(1.0)
-                .gap(METRICS.icon_lead - METRICS.icon)
-                .center_y()
-                .child(
-                    rune::icon(glyph, METRICS.icon)
-                        .key("icon")
-                        .color(p.k.c.icon_base)
-                        .a11y_hidden(),
-                )
-                .child(copy),
+            Some(glyph) => {
+                let lead = row()
+                    .key("lead")
+                    .w(COPY_MIN_WIDTH + METRICS.icon_lead)
+                    .min_w(COPY_MIN_WIDTH + METRICS.icon_lead)
+                    .grow(1.0)
+                    .gap(METRICS.icon_lead - METRICS.icon);
+                let icon = rune::icon(glyph, METRICS.icon)
+                    .key("icon")
+                    .color(p.k.c.icon_base)
+                    .a11y_hidden();
+                // Level with the title's words, which sit a little under
+                // their line's middle: beside a lone title, and on the
+                // title's line above a description, never between the two.
+                if described {
+                    lead.items_start().child(icon.mt(4.0)).child(copy)
+                } else {
+                    lead.center_y().child(icon.mt(1.0)).child(copy)
+                }
+            }
         })
         .child(control)
 }
@@ -796,44 +819,6 @@ pub(super) fn segmented_tx(
 ) -> El {
     SegmentedControl::new(labels, Some(selected))
         .fit()
-        .on_pick(pick)
-        .build(p.k)
-        .key(key)
-        .role("segmented")
-}
-
-/// The inset either side of a segment's label, as `SegmentedControl` pads it.
-const SEGMENT_PX: f32 = 12.0;
-
-/// How wide a segment's label draws: its text at the segment's font, the
-/// kit's UI text (a line height takes no width).
-pub(super) fn segment_label_width(p: Paint, label: &str) -> f32 {
-    rune::text::measure(label, &[], p.k.ty.ui, None).0
-}
-
-/// A [`segmented_tx`] that keeps the room the widest label a segment may ever
-/// show needs: `reserved` holds one such label per segment. A control whose
-/// labels count something (`Turned on · 3`) then stays the same size as the
-/// count changes, so it never moves and a tab never slides out from under the
-/// pointer that is about to press it.
-pub(super) fn segmented_reserved_tx(
-    p: Paint,
-    key: &str,
-    labels: &[&str],
-    reserved: &[&str],
-    selected: usize,
-    pick: impl Fn(&mut Ui, usize, &mut Tx) + Clone + 'static,
-) -> El {
-    debug_assert_eq!(labels.len(), reserved.len(), "one reservation per segment");
-    let widest = labels
-        .iter()
-        .zip(reserved)
-        .map(|(label, reserve)| segment_label_width(p, label).max(segment_label_width(p, reserve)))
-        .fold(0.0_f32, f32::max);
-    let segments = labels.len().max(1) as f32;
-    SegmentedControl::new(labels, Some(selected))
-        // Rounded up, so the kit's own layout never has to truncate a label.
-        .width(Some((widest + 2.0 * SEGMENT_PX).ceil() * segments))
         .on_pick(pick)
         .build(p.k)
         .key(key)
@@ -919,15 +904,17 @@ pub(super) fn select_sized(
         .map(|index| format!("{key}-item{index}"));
     let press = revealing_press(open, format!("{key}-menu"), chosen, toggle);
     let trigger = match detail {
+        // The value and a chevron, as every row's choice is drawn; the
+        // chevron, not the hover fill, ends on the control rail.
         None => Select::new::<&str>(format!("{key}-field"), &[])
-            .appearance(SelectAppearance::Field)
-            .width(width)
+            .appearance(SelectAppearance::Inline)
             .current(Some(label))
             .open(open)
             .trigger(p.k)
             .on_press_tx(press)
             .label(name)
-            .a11y_value(label),
+            .a11y_value(label)
+            .mr(-8.0),
         Some(detail) => detailed_field(p, key, label, detail, open, width)
             .label(name)
             .on_press_tx(press),
@@ -1337,6 +1324,24 @@ pub(crate) fn capsule_confirm<S: 'static>(
     }
 }
 
+/// Wraps modal body items in a scrollable column that hugs its content while
+/// it fits and shrinks to scroll inside `modal_sheet` when the window is
+/// shorter than the body. Spans the modal's full width so card shadows stay
+/// unclipped and the scroll bar runs down the modal's right edge.
+pub(super) fn modal_scroll_body(p: Paint, key: &str, items: Vec<El>) -> El {
+    let card_edge = METRICS.gutter - METRICS.row_px;
+    const SHADOW_ROOM: f32 = 4.0;
+    let content = col()
+        .key("body-content")
+        .px(card_edge)
+        .py(SHADOW_ROOM)
+        .gap(MODAL.gap)
+        .children(items);
+    super::list_detail::fit_scroll_body(p.k, key, content)
+        .mx(-card_edge)
+        .my(-SHADOW_ROOM)
+}
+
 /// Wraps `panel` in a modal sheet's overlay elevation, scrim, and centered
 /// modal layer: keys stay inside, Escape or a press outside runs `close`, and
 /// focus returns to the control that opened it.
@@ -1345,7 +1350,8 @@ pub(super) fn modal_sheet(p: Paint, prefix: &str, mut panel: El, close: fn(&mut 
         panel = panel.box_shadow(*shadow);
     }
     let layer = |key: String| {
-        el().key(key)
+        col()
+            .key(key)
             .role("none")
             .absolute(0.0, 0.0)
             .w_full()
@@ -1357,9 +1363,10 @@ pub(super) fn modal_sheet(p: Paint, prefix: &str, mut panel: El, close: fn(&mut 
             .on_press(close)
             .transition(modal_scrim_transition(p)),
         layer(format!("{prefix}-layer"))
+            .py(MODAL.margin)
             .center()
             .transition(modal_transition(p))
-            .child(panel.modal(true, close)),
+            .child(panel.shrink().min_h(0.0).modal(true, close)),
     ]
 }
 

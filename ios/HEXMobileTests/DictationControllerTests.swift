@@ -1,4 +1,5 @@
 import AVFAudio
+import FluidAudio
 import Speech
 import UIKit
 import XCTest
@@ -29,7 +30,14 @@ private final class FakeAudioCapture: ActiveAudioCapture {
 @MainActor
 private final class FakeAudioManager: AudioManaging {
     var isKeepaliveRunning = false
+    var captureChangesOtherAudio = false
+    var sessionNeedsDeactivationToRestoreOtherAudio = false
+    var audioEvents: [String] = []
     var permissionGranted = true
+    var recordPermission: AVAudioApplication.recordPermission = .undetermined
+    var permissionRequests = 0
+    var delegatesLowerAudioToKeyboard = false
+    var appDucksOtherAudio: Bool { sessionNeedsDeactivationToRestoreOtherAudio }
     var keepaliveShouldThrow = false
     var keepaliveError: Error = CocoaError(.coderInvalidValue)
     var nextCaptureDuration: TimeInterval = 1.4
@@ -48,10 +56,12 @@ private final class FakeAudioManager: AudioManaging {
     var onUnexpectedCaptureEnd: ((URL, Bool) -> Void)?
 
     func requestPermission() async -> Bool {
-        permissionGranted
+        permissionRequests += 1
+        return permissionGranted
     }
 
     func startKeepalive() throws {
+        audioEvents.append("keepalive")
         keepaliveStarts += 1
         if keepaliveShouldThrow {
             isKeepaliveRunning = false
@@ -65,6 +75,8 @@ private final class FakeAudioManager: AudioManaging {
     }
 
     func deactivateSession() {
+        audioEvents.append("deactivate")
+        sessionNeedsDeactivationToRestoreOtherAudio = false
         isKeepaliveRunning = false
         deactivateCount += 1
     }
@@ -75,6 +87,8 @@ private final class FakeAudioManager: AudioManaging {
         microphone: MicrophoneChoice
     ) throws -> any ActiveAudioCapture {
         captureMicrophones.append(microphone)
+        sessionNeedsDeactivationToRestoreOtherAudio = captureChangesOtherAudio
+        audioEvents.append("capture")
         isKeepaliveRunning = false
         if captureShouldThrow {
             throw CocoaError(.fileWriteUnknown)
@@ -515,6 +529,60 @@ final class DictationControllerTests: XCTestCase {
         XCTAssertFalse(UIApplication.shared.isIdleTimerDisabled, "failed")
     }
 
+    func testEveryCaptureExitReleasesOtherAudioBeforeWarmKeepalive() async throws {
+        for exit in ["done", "cancel", "short", "start-error", "interruption", "recorder-error", "keepalive-error"] {
+            let audio = FakeAudioManager()
+            audio.captureChangesOtherAudio = true
+            let transcriber = ControlledTranscriber()
+            let controller = DictationController(
+                audio: audio,
+                keyboardBridge: KeyboardBridge(defaults: defaults),
+                transcriber: transcriber,
+                transcriberFactory: { transcriber },
+                now: { 8_000 },
+                autoPrepareOnInit: false
+            )
+            controller.prepareModel()
+            try await settle()
+            controller.selectWarmDuration(.fiveMinutes)
+            try await settle()
+            audio.audioEvents.removeAll()
+            audio.captureShouldThrow = exit == "start-error"
+            if exit == "short" { audio.nextCaptureDuration = 0.1 }
+            controller.startRecording(keyboardJobID: exit)
+            try await settle()
+            if exit != "start-error" { audio.audioEvents.removeAll() }
+            switch exit {
+            case "start-error": break
+            case "cancel": controller.cancelCurrentJob()
+            case "interruption": controller.handleAudioSystemEvent(.interruptionBegan)
+            case "recorder-error":
+                let url = try XCTUnwrap(audio.createdCaptures.last?.url)
+                audio.onUnexpectedCaptureEnd?(url, false)
+            case "keepalive-error":
+                audio.keepaliveShouldThrow = true
+                controller.finishRecording()
+            default: controller.finishRecording()
+            }
+            // These calls are synchronous: no await before checking the release bracket.
+            let events = audio.audioEvents.filter { $0 != "capture" }
+            XCTAssertEqual(events.first, "deactivate", exit)
+            XCTAssertFalse(audio.sessionNeedsDeactivationToRestoreOtherAudio, exit)
+            if exit == "interruption" {
+                XCTAssertFalse(events.contains("keepalive"))
+                XCTAssertTrue(controller.warmSession.isSuspendedOnInterruption)
+            } else {
+                XCTAssertEqual(events.dropFirst().first, "keepalive", exit)
+            }
+            if exit == "keepalive-error" {
+                XCTAssertFalse(controller.warmSession.isWarm)
+                XCTAssertFalse(audio.isKeepaliveRunning)
+            }
+            controller.selectWarmDuration(.off)
+            try await settle()
+        }
+    }
+
     func testAudioInterruptionsAndRouteChangesNeverLeaveStuckListeningState() async throws {
         let now = 8_000.0
         let audio = FakeAudioManager()
@@ -554,6 +622,169 @@ final class DictationControllerTests: XCTestCase {
         controller.handleAudioSystemEvent(.interruptionBegan)
         XCTAssertEqual(controller.phase, .ready)
         XCTAssertNotEqual(bridge.snapshot().state, .recording)
+    }
+
+    func testPhoneCallInterruptionPreservesSuspendedWarmSessionAndResumesAfterCall() async throws {
+        var now = 20_000.0
+        let audio = FakeAudioManager()
+        let transcriber = ControlledTranscriber()
+        await transcriber.setCannedOutput("Saved before call.")
+        let bridge = KeyboardBridge(defaults: defaults)
+
+        let controller = DictationController(
+            audio: audio,
+            keyboardBridge: bridge,
+            transcriber: transcriber,
+            transcriberFactory: { transcriber },
+            now: { now },
+            autoPrepareOnInit: false
+        )
+        controller.prepareModel()
+        try await settle()
+        controller.selectWarmDuration(.fifteenMinutes)
+        try await settle()
+        XCTAssertTrue(controller.warmSession.isWarm)
+        XCTAssertTrue(audio.isKeepaliveRunning)
+
+        // Start a real dictation (>= 300ms) while warm, then a phone call arrives:
+        // during the call iOS rejects audio reactivation (`keepaliveShouldThrow = true`).
+        audio.nextCaptureDuration = 1.8
+        controller.startRecording(keyboardJobID: "call-long")
+        try await settle()
+        XCTAssertEqual(controller.phase, .recording)
+
+        let startsBeforeCall = audio.keepaliveStarts
+        audio.keepaliveShouldThrow = true
+        controller.handleAudioSystemEvent(.interruptionBegan)
+        try await settle()
+
+        // Warm session MUST stay suspended (not torn down to .cold) and must not attempt keepalive.
+        XCTAssertEqual(audio.keepaliveStarts, startsBeforeCall, "must not reactivate audio while suspended on a call")
+        XCTAssertFalse(audio.isKeepaliveRunning)
+        XCTAssertTrue(controller.warmSession.isWarm)
+        XCTAssertTrue(controller.warmSession.isSuspendedOnInterruption)
+        XCTAssertEqual(controller.transcript, "Saved before call.")
+
+        // Route changes, mediaServicesReset, and a mid-call keyboard handoff must preserve the suspension.
+        controller.handleAudioSystemEvent(.routeOldDeviceUnavailable(lostInput: false))
+        controller.handleAudioSystemEvent(.routeNewDeviceAvailable)
+        controller.handleAudioSystemEvent(.mediaServicesReset)
+        audio.captureShouldThrow = true
+        controller.handleKeyboardLaunch(.startRecording(jobID: "mid-call-handoff", requestedAt: now, style: .polished))
+        try await settle()
+        audio.captureShouldThrow = false
+        XCTAssertEqual(audio.keepaliveStarts, startsBeforeCall)
+        XCTAssertTrue(controller.warmSession.isWarm)
+        XCTAssertTrue(controller.warmSession.isSuspendedOnInterruption)
+
+        // Phone call ends: resume guard fires and brings keepalive back.
+        audio.keepaliveShouldThrow = false
+        now += 45
+        controller.handleAudioSystemEvent(.interruptionEnded(shouldResume: true))
+        XCTAssertTrue(controller.warmSession.isWarm)
+        XCTAssertFalse(controller.warmSession.isSuspendedOnInterruption)
+        XCTAssertTrue(audio.isKeepaliveRunning)
+        XCTAssertEqual(audio.keepaliveStarts, startsBeforeCall + 1)
+
+        // Same invariant when interrupted during a short (< 300ms) recording via cancelCurrentJob().
+        audio.nextCaptureDuration = 0.1
+        controller.startRecording(keyboardJobID: "call-short")
+        try await settle()
+        let startsBeforeShortCall = audio.keepaliveStarts
+        audio.keepaliveShouldThrow = true
+        controller.handleAudioSystemEvent(.interruptionBegan)
+        XCTAssertEqual(audio.keepaliveStarts, startsBeforeShortCall)
+        XCTAssertTrue(controller.warmSession.isSuspendedOnInterruption)
+
+        // Foregrounding while a call is still active stays suspended; once audio is available
+        // again, appBecameActive() recovers even if iOS dropped .interruptionEnded.
+        controller.appBecameActive()
+        XCTAssertTrue(controller.warmSession.isWarm)
+        XCTAssertTrue(controller.warmSession.isSuspendedOnInterruption)
+        XCTAssertFalse(audio.isKeepaliveRunning)
+
+        audio.keepaliveShouldThrow = false
+        controller.appBecameActive()
+        XCTAssertTrue(controller.warmSession.isWarm)
+        XCTAssertFalse(controller.warmSession.isSuspendedOnInterruption)
+        XCTAssertTrue(audio.isKeepaliveRunning)
+
+        // mediaServicesReset during a short warm recording restarts keepalive once (not twice).
+        audio.nextCaptureDuration = 0.1
+        controller.startRecording(keyboardJobID: "reset-short")
+        try await settle()
+        let startsBeforeReset = audio.keepaliveStarts
+        controller.handleAudioSystemEvent(.mediaServicesReset)
+        XCTAssertEqual(audio.keepaliveStarts, startsBeforeReset + 1)
+        XCTAssertTrue(audio.isKeepaliveRunning)
+    }
+
+    func testOutputOnlyRouteLossDoesNotAbortBuiltInMicDictation() async throws {
+        // Pure helper check: AirPods A2DP output disconnect leaves built-in mic active.
+        XCTAssertFalse(SystemAudioManager.didLoseAudioInput(
+            previousInputs: [iPhoneMic],
+            currentInputs: [iPhoneMic]
+        ))
+        // Empty previous inputs means no active input was lost.
+        XCTAssertFalse(SystemAudioManager.didLoseAudioInput(
+            previousInputs: [],
+            currentInputs: [iPhoneMic]
+        ))
+        // Genuine input loss (AirPods HFP or wired headset mic unplugged) returns true.
+        XCTAssertTrue(SystemAudioManager.didLoseAudioInput(
+            previousInputs: [airPods],
+            currentInputs: [iPhoneMic]
+        ))
+        XCTAssertTrue(SystemAudioManager.didLoseAudioInput(
+            previousInputs: [wiredHeadset],
+            currentInputs: [iPhoneMic]
+        ))
+        // Defensive fallback when iOS omits previousRoute.
+        XCTAssertTrue(SystemAudioManager.didLoseAudioInput(
+            previousInputs: nil,
+            currentInputs: [iPhoneMic]
+        ))
+
+        let now = 25_000.0
+        let audio = FakeAudioManager()
+        let transcriber = ControlledTranscriber()
+        await transcriber.setCannedOutput("Keep recording.")
+        let bridge = KeyboardBridge(defaults: defaults)
+
+        let controller = DictationController(
+            audio: audio,
+            keyboardBridge: bridge,
+            transcriber: transcriber,
+            transcriberFactory: { transcriber },
+            now: { now },
+            autoPrepareOnInit: false
+        )
+        controller.prepareModel()
+        try await settle()
+
+        // Active dictation on built-in mic: output-only AirPods disconnect keeps recording alive!
+        audio.nextCaptureDuration = 0.15
+        controller.startRecording(keyboardJobID: "airpods-out")
+        try await settle()
+        XCTAssertEqual(controller.phase, .recording)
+
+        controller.handleAudioSystemEvent(.routeOldDeviceUnavailable(lostInput: false))
+        XCTAssertEqual(controller.phase, .recording, "output-only route loss must not abort built-in mic recording")
+
+        // When the actual input microphone disconnects, short recording cancels cleanly.
+        controller.handleAudioSystemEvent(.routeOldDeviceUnavailable(lostInput: true))
+        XCTAssertEqual(controller.phase, .ready)
+        XCTAssertTrue(controller.transcript.isEmpty)
+
+        // When an active input disconnects after >= 300ms, spoken audio is saved and transcribed.
+        audio.nextCaptureDuration = 1.5
+        controller.startRecording(keyboardJobID: "headset-out")
+        try await settle()
+        XCTAssertEqual(controller.phase, .recording)
+        controller.handleAudioSystemEvent(.routeOldDeviceUnavailable(lostInput: true))
+        try await settle()
+        XCTAssertEqual(controller.phase, .ready)
+        XCTAssertEqual(controller.transcript, "Keep recording.")
     }
 
     func testRecordedWAVFixtureIsValidSilentTestInput() throws {
@@ -620,7 +851,7 @@ final class DictationControllerTests: XCTestCase {
         controller.prepareModel()
         try await settle()
         XCTAssertEqual(controller.warmDuration, .off)
-        XCTAssertFalse(controller.showsKeepMicWarm)
+        XCTAssertTrue(controller.showsKeepMicWarm)
 
         let record = KeyboardSelfDictation(defaults: defaults)
         XCTAssertNil(record.handedToHex)
@@ -642,7 +873,7 @@ final class DictationControllerTests: XCTestCase {
         controller.refreshWarmDuration()
         XCTAssertEqual(controller.warmDuration, .off)
         XCTAssertFalse(controller.keyboardSessionEnabled, "an idle warm session ends")
-        XCTAssertFalse(controller.showsKeepMicWarm)
+        XCTAssertTrue(controller.showsKeepMicWarm)
     }
 
     func testMeterRecoversAfterCaptureStartsTemporarilyNotRecording() async throws {
@@ -841,9 +1072,15 @@ final class DictationControllerTests: XCTestCase {
     /// Intelligence's cleanup), so every style and Lowercase come out the same on both paths,
     /// with Clean up what I say off and on.
     func testInKeyboardDictationWritesEachStyleAsTheAppDoes() async throws {
-        let tagger = CleanupTaggerSettings()
-        let wasEnabled = tagger.isEnabled
-        defer { tagger.isEnabled = wasEnabled }
+        let tagger = CleanupTaggerSettings(defaults: defaults)
+        let emptyCleanupDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hex-empty-cleanup-\(UUID().uuidString)", isDirectory: true)
+        let unloadedCleanup = CleanupV3Engine(
+            directory: emptyCleanupDir,
+            modelsDirectory: emptyCleanupDir,
+            usesDefaultDirectory: false,
+            observeMemoryWarnings: false
+        )
         let heard = "Um, buy milk. Call the dentist about the iphone, no wait, the ipad."
         let audio = FakeAudioManager()
         let transcriber = ControlledTranscriber()
@@ -860,6 +1097,8 @@ final class DictationControllerTests: XCTestCase {
             now: { 97_000 },
             autoPrepareOnInit: false,
             cleanupSettings: AppleIntelligenceCleanupSettings(defaults: defaults),
+            cleanupTagger: unloadedCleanup,
+            cleanupTaggerSettings: tagger,
             customVocabularySettings: vocabulary,
             lowercaseSettings: lowercase,
             typingJournalSettings: TypingJournalSettings(defaults: defaults)
@@ -881,7 +1120,8 @@ final class DictationControllerTests: XCTestCase {
                     style: style,
                     language: "en-US",
                     vocabulary: vocabulary.activeTerms,
-                    lowercase: lower
+                    lowercase: lower,
+                    cleanupTagger: cleanup
                 ).run(heard).formatted
                 XCTAssertEqual(keyboard, controller.transcript, "\(style), cleanup \(cleanup), lowercase \(lower)")
                 outputs.append(keyboard)
@@ -910,9 +1150,7 @@ final class DictationControllerTests: XCTestCase {
     /// say and Format lists on (TestFlight, Nov 20: "Test three." in the keyboard, "test 123"
     /// in the app).
     func testACountReadsTheSameFromTheAppAndTheKeyboard() async throws {
-        let tagger = CleanupTaggerSettings()
-        let wasEnabled = tagger.isEnabled
-        defer { tagger.isEnabled = wasEnabled }
+        let tagger = CleanupTaggerSettings(defaults: defaults)
         tagger.isEnabled = true
         let audio = FakeAudioManager()
         let transcriber = ControlledTranscriber()
@@ -926,6 +1164,7 @@ final class DictationControllerTests: XCTestCase {
             now: { 97_500 },
             autoPrepareOnInit: false,
             cleanupSettings: AppleIntelligenceCleanupSettings(defaults: defaults),
+            cleanupTaggerSettings: tagger,
             customVocabularySettings: CustomVocabularySettings(defaults: defaults),
             lowercaseSettings: lowercase,
             listSettings: DictationListSettings(defaults: defaults),
@@ -1139,12 +1378,25 @@ final class DictationControllerTests: XCTestCase {
     /// Clean up what I say reads its switch from the App Group at the call site, so this
     /// sets the real switch and puts it back.
     func testCleanupTaggerRunsAfterLearnedFixesAndSkipsVerbatim() async throws {
-        let tagger = CleanupTaggerSettings()
-        let wasEnabled = tagger.isEnabled
-        defer { tagger.isEnabled = wasEnabled }
-        CleanupTagger.shared.unload()
-        XCTAssertFalse(CleanupTagger.shared.isLoaded)
+        final class RecordingCleaner: CleanupV3Cleaning, @unchecked Sendable {
+            private let lock = NSLock()
+            private(set) var prepareCalls = 0
+            private(set) var inputs: [String] = []
+            func prepare() { lock.withLock { prepareCalls += 1 } }
+            func unload() {}
+            func clean(
+                _ text: String,
+                engine _: DictationEngine,
+                style _: DictationStyle,
+                protectedTerms _: [String]
+            ) async -> String? {
+                lock.withLock { inputs.append(text) }
+                return text.replacingOccurrences(of: "Tuesday, no wait, ", with: "")
+            }
+        }
 
+        let tagger = CleanupTaggerSettings(defaults: defaults)
+        let spy = RecordingCleaner()
         let now = 95_000.0
         let audio = FakeAudioManager()
         let transcriber = ControlledTranscriber()
@@ -1157,6 +1409,8 @@ final class DictationControllerTests: XCTestCase {
             now: { now },
             autoPrepareOnInit: false,
             cleanupSettings: AppleIntelligenceCleanupSettings(defaults: defaults),
+            cleanupTagger: spy,
+            cleanupTaggerSettings: tagger,
             customVocabularySettings: CustomVocabularySettings(defaults: defaults),
             typingJournalSettings: TypingJournalSettings(defaults: defaults),
             learnedDictationCorrections: { _ in [DictationCorrection(heard: "ship", meant: "send")] }
@@ -1164,30 +1418,26 @@ final class DictationControllerTests: XCTestCase {
         controller.prepareModel()
         try await settle()
 
-        // Off first: recording start must not load the model.
-        for (style, enabled, spoken) in [
-            (DictationStyle.polished, false, "Let's send it Tuesday, no wait, Thursday."),
-            (.polished, true, "Let's send it Thursday."),
-            (.verbatim, true, "Let's send it Tuesday, no wait, Thursday."),
+        for (style, enabled, expectedPrepares, expectedCleans, spoken) in [
+            (DictationStyle.polished, false, 0, 0, "Let's send it Tuesday, no wait, Thursday."),
+            (.polished, true, 1, 1, "Let's send it Thursday."),
+            (.verbatim, true, 1, 1, "Let's send it Tuesday, no wait, Thursday."),
         ] {
             tagger.isEnabled = enabled
             controller.clearTranscript()
             controller.startRecording(keyboardJobID: "tagger-\(style)-\(enabled)", styleOverride: style)
-            if enabled, style == .polished {
-                XCTAssertTrue(CleanupTagger.shared.isLoaded, "recording start loads the model")
-            }
+            XCTAssertEqual(spy.prepareCalls, expectedPrepares, "\(style), enabled \(enabled)")
             try await settle()
             controller.finishRecording()
             try await settle()
+            XCTAssertEqual(spy.inputs.count, expectedCleans)
             XCTAssertEqual(
                 controller.transcript,
                 TranscriptFormatter.format(spoken, style: style),
-                "\(style), experiment \(enabled ? "on" : "off")"
+                "\(style), cleanup \(enabled ? "on" : "off")"
             )
-            if !enabled {
-                XCTAssertFalse(CleanupTagger.shared.isLoaded, "nothing loads while the experiment is off")
-            }
         }
+        XCTAssertEqual(spy.inputs, ["Let's send it Tuesday, no wait, Thursday."])
     }
 
     func testDictationLanguageChangeWaitsForTheDictationInFlight() async throws {
@@ -1994,8 +2244,8 @@ final class DictationControllerTests: XCTestCase {
         XCTAssertEqual(ParakeetUltraModel.directory, SpeechModelStore.parakeetUltra)
         XCTAssertEqual(
             SpeechModelStore.parakeetUltraFolder,
-            "parakeet-ultra-coreml-\(ParakeetUltraModel.revision.prefix(7))",
-            "the keyboard looks for Ultra under its pinned revision"
+            Repo.parakeetUltra.folderName,
+            "FluidAudio's native .ultra loader resolves Repo.parakeetUltra.folderName"
         )
         let files = FileManager.default
         let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -2022,6 +2272,35 @@ final class DictationControllerTests: XCTestCase {
         XCTAssertTrue(SpeechModelStore.isComplete(new), "a complete copy in the App Group stays")
         XCTAssertFalse(files.fileExists(atPath: old.path), "and the old, partial one goes")
         XCTAssertTrue(compiled.isCurrent, "nothing moved: what Core ML compiled still holds")
+
+        // 0.15.5 -> 0.18.5 migration: a complete `parakeet-ultra-coreml-95eaa59` folder stays
+        // readable by the keyboard before Hex opens, then renames in place to `parakeet-ultra`
+        // without re-downloading, even over an interrupted partial at the new path.
+        let speechModels = root.appendingPathComponent("SpeechModels", isDirectory: true)
+        let legacyUltra = speechModels.appendingPathComponent(SpeechModelStore.legacyParakeetUltraFolder, isDirectory: true)
+        let currentUltra = speechModels.appendingPathComponent(SpeechModelStore.parakeetUltraFolder, isDirectory: true)
+        try ParakeetUltraModel.writeStubCompleteModel(in: legacyUltra)
+        XCTAssertTrue(ParakeetUltraModel.isDownloaded(in: legacyUltra))
+        XCTAssertEqual(
+            SpeechModelStore.availableParakeetUltra(in: speechModels),
+            legacyUltra,
+            "the keyboard still finds a complete 0.15.5 Ultra folder before Hex opens to rename it"
+        )
+        try partial(in: currentUltra)
+        XCTAssertFalse(ParakeetUltraModel.isDownloaded(in: currentUltra))
+        compiled.markCurrent()
+        SpeechModelStore.move(
+            from: legacyUltra,
+            to: currentUltra,
+            isComplete: { ParakeetUltraModel.isDownloaded(in: $0) },
+            forgetting: compiled,
+            fileManager: files
+        )
+        XCTAssertFalse(files.fileExists(atPath: legacyUltra.path))
+        XCTAssertTrue(ParakeetUltraModel.isDownloaded(in: currentUltra))
+        XCTAssertTrue(AsrModels.modelsExist(at: currentUltra, version: .ultra))
+        XCTAssertEqual(SpeechModelStore.availableParakeetUltra(in: speechModels), currentUltra)
+        XCTAssertFalse(compiled.isCurrent)
     }
 
     func testTheMultilingualDownloadResumesFromItsPartialFileAndSaysItsBytes() async throws {
@@ -2031,7 +2310,8 @@ final class DictationControllerTests: XCTestCase {
         let partial = model.folder.appendingPathComponent(first.path).appendingPathExtension("partial")
         try FileManager.default.createDirectory(at: partial.deletingLastPathComponent(), withIntermediateDirectories: true)
         try model.bodies[first.path]!.prefix(1000).write(to: partial)
-        XCTAssertEqual(ParakeetUltraModel.bytesOnDisk(in: model.folder, files: model.files), 1000)
+        try Data("\"stub-etag\"".utf8).write(to: partial.appendingPathExtension("etag"))
+        XCTAssertEqual(ParakeetUltraModel.bytesOnDisk(in: model.folder), 1000, ".partial counts, .partial.etag sidecar does not")
 
         let download = model.download()
         download.start()
@@ -2043,7 +2323,7 @@ final class DictationControllerTests: XCTestCase {
         XCTAssertEqual(download.status, "Downloading the multilingual model: 1\u{00A0}KB of 5\u{00A0}KB")
         try await waitUntil { download.state == .loading }
 
-        XCTAssertTrue(ParakeetUltraModel.isDownloaded(in: model.folder, files: model.files))
+        XCTAssertTrue(ParakeetUltraModel.isDownloaded(in: model.folder))
         XCTAssertEqual(UltraStubProtocol.requested.first ?? nil, "bytes=1000-", "resumed with a range")
     }
 
@@ -2077,7 +2357,7 @@ final class DictationControllerTests: XCTestCase {
         network.allowMobileData(for: .multilingual)
         download.start()
         try await waitUntil { download.state == .loading }
-        XCTAssertTrue(ParakeetUltraModel.isDownloaded(in: model.folder, files: model.files))
+        XCTAssertTrue(ParakeetUltraModel.isDownloaded(in: model.folder))
 
         // On Wi-Fi: at once, with no Use mobile data.
         let wifi = SpeechModelDownloadNetwork(defaults: defaults, isUnmetered: true, watchesConnection: false)
@@ -2105,7 +2385,7 @@ final class DictationControllerTests: XCTestCase {
         download.start()
         XCTAssertTrue(download.isWaitingForWiFi)
         network.report(unmetered: true)
-        try await waitUntil { ParakeetUltraModel.bytesOnDisk(in: model.folder, files: model.files) == 800 }
+        try await waitUntil { ParakeetUltraModel.bytesOnDisk(in: model.folder) == 800 }
         XCTAssertTrue(download.isRunning, "Wi-Fi came back: started by itself")
 
         network.report(unmetered: false)
@@ -2143,7 +2423,7 @@ final class DictationControllerTests: XCTestCase {
         try await waitUntil(seconds: 10) { download.state == .loading }
 
         XCTAssertEqual(finished, 1)
-        XCTAssertTrue(ParakeetUltraModel.isDownloaded(in: model.folder, files: model.files))
+        XCTAssertTrue(ParakeetUltraModel.isDownloaded(in: model.folder))
         XCTAssertEqual(
             Array(UltraStubProtocol.requested.prefix(3)),
             [nil, "bytes=1200-", "bytes=2000-"],
@@ -2159,7 +2439,7 @@ final class DictationControllerTests: XCTestCase {
         download.start()
         try await waitUntil(seconds: 10) { download.state == .loading || download.isFailed }
         XCTAssertEqual(download.state, .loading, "each drop came after more bytes, so it kept going")
-        XCTAssertTrue(ParakeetUltraModel.isDownloaded(in: model.folder, files: model.files))
+        XCTAssertTrue(ParakeetUltraModel.isDownloaded(in: model.folder))
     }
 
     func testTheMultilingualDownloadRestartsOnlyAfterALongBackgroundTrip() async throws {
@@ -2193,7 +2473,7 @@ final class DictationControllerTests: XCTestCase {
             [nil, "bytes=1200-"],
             "the suspended transfer resumed from its partial file"
         )
-        XCTAssertTrue(ParakeetUltraModel.isDownloaded(in: model.folder, files: model.files))
+        XCTAssertTrue(ParakeetUltraModel.isDownloaded(in: model.folder))
     }
 
     func testAMultilingualDownloadThatKeepsFailingSaysWhatHappened() async throws {
@@ -2215,6 +2495,18 @@ final class DictationControllerTests: XCTestCase {
             ParakeetUltraDownload.message(for: URLError(.notConnectedToInternet)),
             "The multilingual model's download stopped. Check your connection and try again."
         )
+        XCTAssertEqual(
+            ParakeetUltraDownload.message(for: DownloadError.stalled(path: "Encoder.mlmodelc", window: 20)),
+            "The multilingual model's download stopped. Check your connection and try again."
+        )
+        XCTAssertEqual(
+            ParakeetUltraDownload.message(for: DownloadError.rateLimited(statusCode: 429, message: "slow down")),
+            "Hugging Face is limiting downloads right now. Try again in a few minutes."
+        )
+        XCTAssertEqual(
+            ParakeetUltraDownload.message(for: DownloadError.invalidArtifact(path: "weight.bin", reason: "short")),
+            "Part of the multilingual model arrived damaged. Try again."
+        )
         XCTAssertTrue(ParakeetUltraDownload.message(for: CocoaError(.fileWriteOutOfSpace)).contains("free space"))
         XCTAssertEqual(ParakeetUltraDownload.backoff(1), 2)
         XCTAssertEqual(ParakeetUltraDownload.backoff(4), 16)
@@ -2227,7 +2519,7 @@ final class DictationControllerTests: XCTestCase {
         UltraStubProtocol.script([.hang(800)])
         let download = model.download(stallLimit: .seconds(30))
         download.start()
-        try await waitUntil { ParakeetUltraModel.bytesOnDisk(in: model.folder, files: model.files) == 800 }
+        try await waitUntil { ParakeetUltraModel.bytesOnDisk(in: model.folder) == 800 }
 
         await download.stop()
         XCTAssertEqual(download.state, .idle)
@@ -2245,7 +2537,7 @@ final class DictationControllerTests: XCTestCase {
         let partial = model.folder.appendingPathComponent(first.path).appendingPathExtension("partial")
         try FileManager.default.createDirectory(at: partial.deletingLastPathComponent(), withIntermediateDirectories: true)
         try model.bodies[first.path]!.prefix(1000).write(to: partial)
-        XCTAssertTrue(ParakeetUltraModel.removeUnlessComplete(from: model.folder, files: model.files))
+        XCTAssertTrue(ParakeetUltraModel.removeUnlessComplete(from: model.folder))
         XCTAssertFalse(FileManager.default.fileExists(atPath: model.folder.path), "a part-way download goes")
 
         for file in model.files {
@@ -2253,35 +2545,37 @@ final class DictationControllerTests: XCTestCase {
             try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
             try model.bodies[file.path]!.write(to: destination)
         }
-        XCTAssertTrue(ParakeetUltraModel.isDownloaded(in: model.folder, files: model.files))
-        XCTAssertFalse(ParakeetUltraModel.removeUnlessComplete(from: model.folder, files: model.files))
-        XCTAssertTrue(ParakeetUltraModel.isDownloaded(in: model.folder, files: model.files), "a complete one stays")
+        XCTAssertTrue(ParakeetUltraModel.isDownloaded(in: model.folder))
+        XCTAssertFalse(ParakeetUltraModel.removeUnlessComplete(from: model.folder))
+        XCTAssertTrue(ParakeetUltraModel.isDownloaded(in: model.folder), "a complete one stays")
     }
 
-    func testParakeetUltrasFilesArePinnedAndComplete() throws {
-        let files = ParakeetUltraModel.files
-        XCTAssertEqual(Set(files.map(\.path)).count, files.count)
-        for model in ["Preprocessor", "Encoder", "Decoder", "JointDecisionv3"] {
-            XCTAssertTrue(files.contains { $0.path == "\(model).mlmodelc/weights/weight.bin" }, model)
-            XCTAssertTrue(files.contains { $0.path == "\(model).mlmodelc/model.mil" }, model)
-        }
-        XCTAssertTrue(files.allSatisfy { $0.sha256.count == 64 })
-        XCTAssertEqual(ParakeetUltraModel.totalBytes, 632_162_964)
-        for file in files {
-            XCTAssertTrue(ParakeetUltraModel.url(for: file).absoluteString.contains("/resolve/\(ParakeetUltraModel.revision)/"))
-        }
+    func testParakeetUltraUsesFluidAudiosNativeUltraRepoAndDetectsIncompleteBundles() throws {
+        XCTAssertEqual(Repo.parakeetUltra.remotePath, "FluidInference/parakeet-ultra-coreml")
+        XCTAssertEqual(Repo.parakeetUltra.folderName, SpeechModelStore.parakeetUltraFolder)
+        XCTAssertEqual(AsrModelVersion.ultra.blankId, 8192)
+        XCTAssertTrue(AsrModelVersion.ultra.isV3Family)
+        XCTAssertEqual(ParakeetUltraModel.expectedBytes, 632_162_964)
 
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let folder = root.appendingPathComponent(SpeechModelStore.parakeetUltraFolder, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: folder) }
+        defer { try? FileManager.default.removeItem(at: root) }
         XCTAssertFalse(ParakeetUltraModel.isDownloaded(in: folder))
-        let vocabulary = folder.appendingPathComponent("vocab.json")
-        try Data(#"{"0": "<unk>", "8191": "▁ja"}"#.utf8).write(to: vocabulary)
-        XCTAssertEqual(try ParakeetUltraModel.vocabulary(at: vocabulary), [0: "<unk>", 8191: "▁ja"])
-        XCTAssertEqual(
-            try ParakeetUltraModel.sha256(of: vocabulary),
-            "ec2185c71d79a203174eba2b46e5d20431bdc1d0f275735d1f22f284d1759b24"
-        )
+
+        try ParakeetUltraModel.writeStubCompleteModel(in: folder)
+        XCTAssertTrue(ParakeetUltraModel.isDownloaded(in: folder))
+
+        // A lingering `.partial` file marks the folder incomplete even with bundles present.
+        let strayPartial = folder.appendingPathComponent("Encoder.mlmodelc/weights/weight.bin.partial")
+        try Data("p".utf8).write(to: strayPartial)
+        XCTAssertFalse(ParakeetUltraModel.isDownloaded(in: folder))
+        try FileManager.default.removeItem(at: strayPartial)
+        XCTAssertTrue(ParakeetUltraModel.isDownloaded(in: folder))
+
+        // Removing the vocabulary file marks the folder incomplete too.
+        try FileManager.default.removeItem(at: folder.appendingPathComponent(ModelNames.ASR.vocabularyFile))
+        XCTAssertFalse(ParakeetUltraModel.isDownloaded(in: folder))
     }
 
     func testTurningMultilingualParakeetOnOrOffPreparesAgainOnceIdle() async throws {
@@ -2869,6 +3163,151 @@ final class DictationControllerTests: XCTestCase {
     }
 
     /// `twice` lets the warm session loop (every 100 ms) look at least twice.
+
+    private func automaticWarmController(_ audio: FakeAudioManager) -> DictationController {
+        let transcriber = ControlledTranscriber()
+        return DictationController(audio: audio, keyboardBridge: KeyboardBridge(defaults: defaults),
+                                  transcriber: transcriber, transcriberFactory: { transcriber },
+                                  autoPrepareOnInit: false)
+    }
+
+    func testAutomaticWarmWaitsForActiveLaunchModelAndGrantedPermission() async throws {
+        let audio = FakeAudioManager()
+        let controller = automaticWarmController(audio)
+        defer { controller.endWarmSession() }
+        controller.setWarmDuration(.fiveMinutes)
+        controller.appBecameActive() // The initial scene callback precedes model readiness.
+        XCTAssertEqual(audio.keepaliveStarts, 0)
+        controller.prepareModel()
+        try await settle()
+        for permission in [AVAudioApplication.recordPermission.undetermined, .denied] {
+            audio.recordPermission = permission
+            controller.appBecameActive()
+            XCTAssertEqual(audio.keepaliveStarts, 0)
+        }
+        audio.recordPermission = .granted
+        controller.automaticallyWarmIfNeeded(isSnapshot: true)
+        XCTAssertEqual(audio.keepaliveStarts, 0, "snapshot fixtures must never open the microphone")
+        controller.appBecameActive()
+        controller.appBecameActive()
+        XCTAssertEqual(audio.keepaliveStarts, 1, "duplicate active notifications are harmless")
+        XCTAssertEqual(audio.permissionRequests, 0)
+        controller.endWarmSession()
+        controller.prepareModel()
+        try await settle()
+        XCTAssertEqual(audio.keepaliveStarts, 2, "model preparation finishing in an active scene arms once")
+        controller.endWarmSession()
+        controller.appMovedToBackground()
+        controller.prepareModel()
+        try await settle()
+        XCTAssertEqual(audio.keepaliveStarts, 2)
+        controller.appBecameActive()
+        XCTAssertEqual(audio.keepaliveStarts, 3)
+    }
+
+    func testOnlyManualTurnOffSuppressesAutomaticWarmAndFailureDeactivates() async throws {
+        let audio = FakeAudioManager()
+        audio.recordPermission = .granted
+        let controller = automaticWarmController(audio)
+        defer { controller.endWarmSession() }
+        controller.setWarmDuration(.fiveMinutes)
+        controller.prepareModel()
+        try await settle()
+        controller.appBecameActive()
+        controller.turnOffWarmSession()
+        controller.appBecameActive()
+        XCTAssertFalse(controller.keyboardSessionEnabled)
+        controller.appMovedToBackground()
+        controller.appBecameActive()
+        XCTAssertTrue(controller.keyboardSessionEnabled)
+        controller.setWarmSession(.warm(expiresAt: 0, suspendedOnInterruption: false))
+        try await settle(twice: true) // The real expiry loop tears it down.
+        XCTAssertFalse(controller.suppressedAutomaticWarmUntilForeground)
+        XCTAssertFalse(controller.keyboardSessionEnabled)
+        audio.keepaliveShouldThrow = true
+        let deactivations = audio.deactivateCount
+        controller.automaticallyWarmIfNeeded()
+        XCTAssertEqual(audio.deactivateCount, deactivations + 1)
+        XCTAssertEqual(controller.phase, .ready)
+        XCTAssertNil(KeyboardBridge(defaults: defaults).snapshot().message)
+        XCTAssertFalse(controller.suppressedAutomaticWarmUntilForeground)
+        audio.keepaliveShouldThrow = false
+        controller.automaticallyWarmIfNeeded()
+        XCTAssertTrue(controller.keyboardSessionEnabled)
+    }
+
+    func testOnlyAcceptedInAppCaptureArmsWarmCarryover() async throws {
+        let audio = FakeAudioManager()
+        audio.recordPermission = .granted
+        let controller = automaticWarmController(audio)
+        defer { controller.endWarmSession() }
+        controller.setWarmDuration(.fiveMinutes)
+        controller.prepareModel()
+        try await settle()
+        controller.appBecameActive()
+        controller.endWarmSession() // Expired, with the app still active.
+        for duration in [0.1, 1.0] {
+            audio.nextCaptureDuration = duration
+            controller.startRecording()
+            try await settle()
+            XCTAssertFalse(controller.keyboardSessionEnabled, "capture start never arms carryover")
+            controller.cancelCurrentJob()
+            XCTAssertFalse(audio.isKeepaliveRunning)
+            controller.startRecording()
+            try await settle()
+            controller.finishRecording()
+            XCTAssertEqual(audio.isKeepaliveRunning, duration >= 0.30)
+            try await settle()
+        }
+        controller.setWarmDuration(.off)
+        XCTAssertFalse(audio.isKeepaliveRunning)
+    }
+
+    func testShortcutWarmIsOneShotAndOffStillEndsAnInFlightWarmSession() async throws {
+        let audio = FakeAudioManager()
+        let controller = automaticWarmController(audio)
+        defer { controller.endWarmSession() }
+        controller.setWarmDuration(.off)
+        controller.prepareModel()
+        try await settle()
+        _ = await HexSystemCommandBus.shared.dispatch(.warmSession)
+        try await settle()
+        let bridge = KeyboardBridge(defaults: defaults)
+        XCTAssertTrue(controller.keyboardSessionEnabled)
+        XCTAssertEqual(bridge.warmDuration, .off)
+        XCTAssertFalse(bridge.hasExplicitWarmDuration, "a Shortcut is not a permanent opt-in")
+        controller.startRecording(keyboardJobID: "one-shot")
+        try await settle()
+        controller.finishRecording()
+        XCTAssertTrue(audio.isKeepaliveRunning, "the one-shot warm window survives a capture")
+        try await settle()
+        controller.startRecording()
+        try await settle()
+        controller.selectWarmDuration(.off)
+        controller.finishRecording()
+        XCTAssertFalse(audio.isKeepaliveRunning)
+    }
+
+    func testOnlyBackgroundKeyboardCaptureDelegatesLowerAudio() async throws {
+        let audio = FakeAudioManager()
+        let controller = automaticWarmController(audio)
+        controller.prepareModel()
+        try await settle()
+        for background in [false, true] {
+            if background { controller.appMovedToBackground() } else { controller.appBecameActive() }
+            for keyboardJob in [String?.none, "keyboard"] {
+                audio.captureChangesOtherAudio = !(background && keyboardJob != nil)
+                controller.startRecording(keyboardJobID: keyboardJob, copyToPasteboard: keyboardJob == nil)
+                try await settle()
+                XCTAssertEqual(audio.delegatesLowerAudioToKeyboard, background && keyboardJob != nil)
+                XCTAssertEqual(KeyboardBridge(defaults: defaults).snapshot().appDucksOtherAudio,
+                               audio.captureChangesOtherAudio)
+                controller.cancelCurrentJob()
+                XCTAssertFalse(KeyboardBridge(defaults: defaults).snapshot().appDucksOtherAudio)
+            }
+        }
+    }
+
     private func settle(twice: Bool = false) async throws {
         for _ in 0..<(twice ? 16 : 8) {
             try await Task.sleep(for: .milliseconds(25))
@@ -2887,23 +3326,44 @@ final class DictationControllerTests: XCTestCase {
     }
 }
 
-/// Two small files standing in for Parakeet Ultra's, served by `UltraStubProtocol`.
+/// Complete v3-family `.mlmodelc` stub layout (5,000 bytes total) in a `parakeet-ultra` folder,
+/// served over HTTP byte ranges by `UltraStubProtocol` so `ParakeetUltraDownload` and
+/// `AsrModels.modelsExist(at:version: .ultra)` are exercised together.
 @MainActor
 private struct UltraStubModel {
-    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ultra-\(UUID().uuidString)")
+    struct StubFile: Sendable {
+        let path: String
+        let size: Int
+    }
+
+    private let root = FileManager.default.temporaryDirectory.appendingPathComponent("ultra-\(UUID().uuidString)", isDirectory: true)
+    var folder: URL { root.appendingPathComponent(SpeechModelStore.parakeetUltraFolder, isDirectory: true) }
     let bodies: [String: Data]
-    let files: [ParakeetUltraModel.File]
+    let files: [StubFile]
 
     init() throws {
+        let mil = Data(#"program() { "@model_path/weights/weight.bin" }"#.utf8) // 46 bytes
+        let coremlData = Data(repeating: 0x01, count: 10)
+        var entries: [(String, Data)] = [
+            ("Encoder.mlmodelc/weights/weight.bin", Data((0..<3000).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ 7) })),
+            ("Encoder.mlmodelc/coremldata.bin", coremlData),
+            ("Encoder.mlmodelc/model.mil", mil),
+        ]
+        for bundle in ["Preprocessor.mlmodelc", "Decoder.mlmodelc", "JointDecisionv3.mlmodelc"] {
+            entries.append(("\(bundle)/coremldata.bin", coremlData))
+            entries.append(("\(bundle)/model.mil", mil))
+            entries.append(("\(bundle)/weights/weight.bin", Data(repeating: 0x02, count: 200)))
+        }
+        let usedBytes = entries.reduce(0) { $0 + $1.1.count }
+        let vocabPrefix = #"{"0":"<unk>"}"#
+        let vocabPadding = String(repeating: " ", count: max(0, 5000 - usedBytes - vocabPrefix.utf8.count))
+        entries.append((ModelNames.ASR.vocabularyFile, Data((vocabPrefix + vocabPadding).utf8)))
+
         var bodies: [String: Data] = [:]
-        var files: [ParakeetUltraModel.File] = []
-        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: scratch) }
-        for (path, size) in [("Encoder.mlmodelc/weights/weight.bin", 3000), ("parakeet_vocab.json", 2000)] {
-            let body = Data((0..<size).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ path.count) })
-            try body.write(to: scratch)
+        var files: [StubFile] = []
+        for (path, body) in entries {
             bodies[path] = body
-            files.append(.init(path: path, size: Int64(size), sha256: try ParakeetUltraModel.sha256(of: scratch)))
+            files.append(StubFile(path: path, size: body.count))
         }
         self.bodies = bodies
         self.files = files
@@ -2914,21 +3374,104 @@ private struct UltraStubModel {
         stallLimit: Duration = .seconds(1),
         now: @escaping () -> Date = { Date() }
     ) -> ParakeetUltraDownload {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.protocolClasses = [UltraStubProtocol.self]
+        let files = self.files
         return ParakeetUltraDownload(
             directory: folder,
-            files: files,
-            base: "https://stub.invalid/model",
-            session: URLSession(configuration: configuration),
+            expectedBytes: 5000,
             stallLimit: stallLimit,
             backoff: { _ in 0 },
-            now: now
+            now: now,
+            transfer: { directory, progress in
+                try await Self.transfer(files: files, to: directory, progress: progress)
+            }
         )
     }
 
+    nonisolated private static func transfer(
+        files: [StubFile],
+        to directory: URL,
+        progress: @escaping @Sendable (Int64) -> Void
+    ) async throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        progress(ParakeetUltraModel.bytesOnDisk(in: directory))
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [UltraStubProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.finishTasksAndInvalidate() }
+
+        for file in files {
+            try Task.checkCancellation()
+            let destination = directory.appendingPathComponent(file.path)
+            if let existing = (try? fm.attributesOfItem(atPath: destination.path)[.size] as? NSNumber)?.intValue,
+               existing == file.size {
+                continue
+            }
+            let partial = destination.appendingPathExtension("partial")
+            try fm.createDirectory(at: partial.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let offset = (try? fm.attributesOfItem(atPath: partial.path)[.size] as? NSNumber)?.intValue ?? 0
+            var request = URLRequest(url: URL(string: "https://stub.invalid/model/\(file.path)")!)
+            if offset > 0 {
+                request.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range")
+            }
+            let (bytes, response) = try await session.bytes(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                throw DownloadError.invalidResponse
+            }
+            if http.statusCode == 429 || http.statusCode >= 500 {
+                throw DownloadError.rateLimited(statusCode: http.statusCode, message: "HTTP \(http.statusCode)")
+            }
+            guard (200..<300).contains(http.statusCode) else {
+                throw DownloadError.downloadFailed(
+                    path: file.path,
+                    underlying: NSError(domain: "HTTP", code: http.statusCode)
+                )
+            }
+            if !fm.fileExists(atPath: partial.path) {
+                fm.createFile(atPath: partial.path, contents: nil)
+            }
+            let handle = try FileHandle(forWritingTo: partial)
+            if http.statusCode == 206 {
+                try handle.seekToEnd()
+            } else {
+                try handle.truncate(atOffset: 0)
+            }
+            var buffer = Data()
+            do {
+                for try await byte in bytes {
+                    buffer.append(byte)
+                    if buffer.count >= 200 {
+                        try handle.write(contentsOf: buffer)
+                        buffer.removeAll(keepingCapacity: true)
+                        progress(ParakeetUltraModel.bytesOnDisk(in: directory))
+                    }
+                }
+                if !buffer.isEmpty {
+                    try handle.write(contentsOf: buffer)
+                    progress(ParakeetUltraModel.bytesOnDisk(in: directory))
+                }
+                try handle.close()
+            } catch {
+                if !buffer.isEmpty {
+                    try? handle.write(contentsOf: buffer)
+                    progress(ParakeetUltraModel.bytesOnDisk(in: directory))
+                }
+                try? handle.close()
+                throw error
+            }
+            if fm.fileExists(atPath: destination.path) {
+                try? fm.removeItem(at: destination)
+            }
+            try fm.moveItem(at: partial, to: destination)
+            try? fm.removeItem(at: partial.appendingPathExtension("etag"))
+            progress(ParakeetUltraModel.bytesOnDisk(in: directory))
+        }
+        SpeechModelStore.markComplete(directory)
+    }
+
     func remove() {
-        try? FileManager.default.removeItem(at: folder)
+        try? FileManager.default.removeItem(at: root)
     }
 }
 
@@ -3737,19 +4280,40 @@ private final class FakeAudioSession: AudioSessionControlling {
         case category(AVAudioSession.Category, AVAudioSession.Mode, AVAudioSession.CategoryOptions)
         case preferredInput(AVAudioSession.Port?)
         case active(Bool, AVAudioSession.SetActiveOptions)
+        case prefersNoInterruptionsFromSystemAlerts(Bool)
     }
 
     var calls: [Call] = []
+    var categoryError: Error?
+    var deactivationError: Error?
     var isOtherAudioPlaying = false
     private(set) var category = AVAudioSession.Category.soloAmbient
     private(set) var mode = AVAudioSession.Mode.default
     private(set) var categoryOptions: AVAudioSession.CategoryOptions = []
     /// What iOS offers: Bluetooth hands-free inputs only in a category that allows them.
     var connected: [Microphone] = []
+    /// Simulates a headset or Bluetooth car kit that doesn't support iOS 26's
+    /// `.bluetoothHighQualityRecording` and falls back to HFP.
+    var routeSupportsHighQualityBluetooth = true
+    private(set) var prefersNoInterruptionsFromSystemAlerts = false
     private var allowsBluetooth = false
 
     var microphones: [Microphone] {
         connected.filter { allowsBluetooth || ($0.port != .bluetoothHFP && $0.port != .bluetoothLE) }
+    }
+
+    var currentInputs: [Microphone] {
+        microphones
+    }
+
+    var isBluetoothHighQualityRecordingEnabled: Bool? {
+        guard #available(iOS 26.0, *),
+              microphones.contains(where: { $0.port == .bluetoothHFP || $0.port == .bluetoothLE }) else {
+            return nil
+        }
+        return mode == .default
+            && categoryOptions.contains(.bluetoothHighQualityRecording)
+            && routeSupportsHighQualityBluetooth
     }
 
     func setCategory(
@@ -3758,12 +4322,20 @@ private final class FakeAudioSession: AudioSessionControlling {
         options: AVAudioSession.CategoryOptions
     ) throws {
         calls.append(.category(category, mode, options))
+        if let error = categoryError {
+            categoryError = nil
+            throw error
+        }
         self.category = category
         self.mode = mode
         // iOS adds the active mode's implicit options: `.voiceChat` records
         // Bluetooth hands-free itself, whether or not it was asked for.
         let implicit: AVAudioSession.CategoryOptions = mode == .voiceChat ? [.allowBluetoothHFP] : []
-        categoryOptions = options.union(implicit)
+        var effective = options.union(implicit)
+        if #available(iOS 26.0, *), !routeSupportsHighQualityBluetooth {
+            effective.remove(.bluetoothHighQualityRecording)
+        }
+        categoryOptions = effective
         allowsBluetooth = categoryOptions.contains(.allowBluetoothHFP)
     }
 
@@ -3773,6 +4345,12 @@ private final class FakeAudioSession: AudioSessionControlling {
 
     func setActive(_ active: Bool, options: AVAudioSession.SetActiveOptions) throws {
         calls.append(.active(active, options))
+        if !active, let deactivationError { throw deactivationError }
+    }
+
+    func setPrefersNoInterruptionsFromSystemAlerts(_ inValue: Bool) throws {
+        prefersNoInterruptionsFromSystemAlerts = inValue
+        calls.append(.prefersNoInterruptionsFromSystemAlerts(inValue))
     }
 }
 
@@ -3784,6 +4362,49 @@ private let wiredHeadset = Microphone(uid: "Wired Headset Microphone", name: "He
 
 @MainActor
 final class AudioSessionSetupTests: XCTestCase {
+    func testBackgroundCategoryRefusalKeepsTheMixingWarmRoute() throws {
+        let session = FakeAudioSession()
+        let audio = SystemAudioManager(session: session)
+        try audio.configureAudioSession(recordingFrom: nil)
+        session.calls.removeAll()
+        session.categoryError = NSError(domain: NSOSStatusErrorDomain, code: 560_557_684)
+        try audio.configureAudioSession(recordingFrom: .bluetooth)
+        XCTAssertEqual(session.mode, .measurement)
+        XCTAssertEqual(session.categoryOptions, [.mixWithOthers, .allowBluetoothA2DP, .defaultToSpeaker])
+        XCTAssertTrue(session.calls.contains(.active(true, [])))
+        XCTAssertFalse(session.calls.contains(.active(false, .notifyOthersOnDeactivation)))
+    }
+
+    func testVoiceAndBluetoothReleaseBeforeReturningToIdleMixing() throws {
+        let suite = "hex.tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let voice = VoiceIsolationSettings(defaults: defaults)
+        for microphone in [MicrophoneChoice.automatic, .bluetooth] {
+            voice.isEnabled = microphone == .automatic
+            let session = FakeAudioSession()
+            let audio = SystemAudioManager(session: session, voiceIsolation: voice)
+            try audio.configureAudioSession(recordingFrom: microphone)
+            XCTAssertTrue(audio.sessionNeedsDeactivationToRestoreOtherAudio)
+            session.calls.removeAll()
+            try audio.configureAudioSession(recordingFrom: nil)
+            XCTAssertEqual(session.calls.first, .active(false, .notifyOthersOnDeactivation))
+            XCTAssertEqual(session.mode, .measurement)
+            XCTAssertEqual(session.categoryOptions, [.mixWithOthers, .allowBluetoothA2DP, .defaultToSpeaker])
+            XCTAssertFalse(audio.sessionNeedsDeactivationToRestoreOtherAudio)
+        }
+    }
+
+    func testFailedDeactivationNeverRestartsKeepaliveOverTheOldRoute() throws {
+        let session = FakeAudioSession()
+        let audio = SystemAudioManager(session: session)
+        try audio.configureAudioSession(recordingFrom: .bluetooth)
+        session.calls.removeAll()
+        session.deactivationError = NSError(domain: NSOSStatusErrorDomain, code: -1)
+        XCTAssertThrowsError(try audio.configureAudioSession(recordingFrom: nil))
+        XCTAssertEqual(session.calls, [.active(false, .notifyOthersOnDeactivation)])
+    }
+
     /// TestFlight build 129 (iOS 27.3): a warm session's dictation began in the background
     /// with the category set again, unchanged, and iOS 27 refused it ("Another app is using
     /// audio"). The category is set only when it changes; a choice that needs another one
@@ -3837,8 +4458,8 @@ final class AudioSessionSetupTests: XCTestCase {
         try audio.configureAudioSession(recordingFrom: nil)
         XCTAssertEqual(
             onSession.calls.filter { if case .category = $0 { true } else { false } }.count,
-            1,
-            "the implicit option doesn't set the category again while the mode stays the same"
+            2,
+            "idle keepalive leaves voiceChat and releases its implicit HFP route"
         )
     }
 
@@ -3853,7 +4474,7 @@ final class AudioSessionSetupTests: XCTestCase {
                 return XCTFail("the category is set first")
             }
             XCTAssertEqual(category, .playAndRecord)
-            XCTAssertEqual(mode, .measurement)
+            XCTAssertEqual(mode, MicrophoneRoute.mode(allowingBluetooth: choice == .bluetooth))
             XCTAssertTrue(options.contains(.mixWithOthers), "never interrupts another app's video or music")
             XCTAssertFalse(options.contains(.duckOthers))
             XCTAssertTrue(options.contains(.allowBluetoothA2DP))
@@ -3861,8 +4482,94 @@ final class AudioSessionSetupTests: XCTestCase {
                 options.contains(.allowBluetoothHFP), choice == .bluetooth,
                 "Bluetooth hands-free microphones only for a dictation with Bluetooth chosen, never the keepalive"
             )
+            if #available(iOS 26.0, *) {
+                XCTAssertEqual(
+                    options.contains(.bluetoothHighQualityRecording), choice == .bluetooth,
+                    "iOS 26+ requests full-bandwidth Bluetooth recording alongside HFP fallback only for Bluetooth"
+                )
+            }
             XCTAssertEqual(session.calls[1], .active(true, []))
         }
+    }
+
+    func testBluetoothHighQualityRecordingUsesDefaultModeWithFallbackAndResetsAlerts() throws {
+        // Pre-iOS 26 fallback contract: `.measurement` mode and `.allowBluetoothHFP` alone.
+        XCTAssertEqual(
+            MicrophoneRoute.mode(allowingBluetooth: true, voiceIsolation: false, highQualityAvailable: false),
+            .measurement
+        )
+        let fallbackOptions = MicrophoneRoute.categoryOptions(
+            allowingBluetooth: true,
+            voiceIsolation: false,
+            highQualityAvailable: false
+        )
+        XCTAssertTrue(fallbackOptions.contains(.allowBluetoothHFP))
+        if #available(iOS 26.0, *) {
+            XCTAssertFalse(fallbackOptions.contains(.bluetoothHighQualityRecording))
+        }
+
+        guard #available(iOS 26.0, *) else { return }
+
+        // Supporting AirPods on iOS 26+: `.default` mode, both `.bluetoothHighQualityRecording`
+        // and `.allowBluetoothHFP`, alert interruptions suppressed while active and reset when
+        // returning to the warm keepalive or deactivating.
+        let session = FakeAudioSession()
+        session.connected = [iPhoneMic, airPods]
+        let audio = SystemAudioManager(session: session)
+        try audio.configureAudioSession(recordingFrom: .bluetooth)
+        XCTAssertEqual(session.mode, .default)
+        XCTAssertTrue(session.categoryOptions.contains(.bluetoothHighQualityRecording))
+        XCTAssertTrue(session.categoryOptions.contains(.allowBluetoothHFP))
+        XCTAssertTrue(session.prefersNoInterruptionsFromSystemAlerts)
+        XCTAssertEqual(session.isBluetoothHighQualityRecordingEnabled, true)
+
+        // Back-to-back Bluetooth dictations keep the category untouched (TestFlight 129 guard).
+        try audio.configureAudioSession(recordingFrom: .bluetooth)
+        XCTAssertEqual(
+            session.calls.filter { if case .category = $0 { true } else { false } }.count,
+            1
+        )
+
+        // Returning to the warm keepalive resets alert suppression and drops HFP/HQ.
+        try audio.configureAudioSession(recordingFrom: nil)
+        XCTAssertEqual(session.mode, .measurement)
+        XCTAssertFalse(session.categoryOptions.contains(.allowBluetoothHFP))
+        XCTAssertFalse(session.categoryOptions.contains(.bluetoothHighQualityRecording))
+        XCTAssertFalse(session.prefersNoInterruptionsFromSystemAlerts)
+
+        // Non-supporting Bluetooth car kit: falls back to HFP without repeating `setCategory`
+        // on consecutive captures, and `deactivateSession()` resets alert suppression.
+        let carSession = FakeAudioSession()
+        carSession.connected = [iPhoneMic, bluetoothCar]
+        carSession.routeSupportsHighQualityBluetooth = false
+        let carAudio = SystemAudioManager(session: carSession)
+        try carAudio.configureAudioSession(recordingFrom: .bluetooth)
+        XCTAssertTrue(carSession.categoryOptions.contains(.allowBluetoothHFP))
+        XCTAssertFalse(carSession.categoryOptions.contains(.bluetoothHighQualityRecording))
+        XCTAssertEqual(carSession.isBluetoothHighQualityRecordingEnabled, false)
+        try carAudio.configureAudioSession(recordingFrom: .bluetooth)
+        XCTAssertEqual(
+            carSession.calls.filter { if case .category = $0 { true } else { false } }.count,
+            1,
+            "HFP fallback stripping .bluetoothHighQualityRecording does not re-set the category"
+        )
+        carAudio.deactivateSession()
+        XCTAssertFalse(carSession.prefersNoInterruptionsFromSystemAlerts)
+
+        // Voice Isolation keeps `.voiceChat` and omits `.bluetoothHighQualityRecording`
+        // (which is compatible only with `.default` mode).
+        let suite = "hex.tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let voiceSettings = VoiceIsolationSettings(defaults: defaults)
+        voiceSettings.isEnabled = true
+        let isolatedSession = FakeAudioSession()
+        isolatedSession.connected = [iPhoneMic, airPods]
+        try SystemAudioManager(session: isolatedSession, voiceIsolation: voiceSettings)
+            .configureAudioSession(recordingFrom: .bluetooth)
+        XCTAssertEqual(isolatedSession.mode, .voiceChat)
+        XCTAssertFalse(isolatedSession.categoryOptions.contains(.bluetoothHighQualityRecording))
+        XCTAssertFalse(isolatedSession.prefersNoInterruptionsFromSystemAlerts)
     }
 
     /// Ryan's car: in CarPlay, Automatic (the default) records from the car's microphone, not
@@ -3949,14 +4656,20 @@ final class AudioSessionSetupTests: XCTestCase {
     }
 
     func testTheKeyboardAsksAudioItsCaptureStoppedToResume() throws {
-        XCTAssertTrue(InterruptedAudio.shouldAskToResume(playingAtStart: true, playingNow: false))
-        XCTAssertFalse(InterruptedAudio.shouldAskToResume(playingAtStart: true, playingNow: true), "audio that mixed kept playing")
-        XCTAssertFalse(InterruptedAudio.shouldAskToResume(playingAtStart: false, playingNow: false), "nothing was playing")
-
         let session = FakeAudioSession()
-        try InterruptedAudio.askToResume(session)
+        try InterruptedAudio.restoreAfterWebCapture(session, playingAtStart: false)
+        XCTAssertTrue(session.calls.isEmpty)
+        try InterruptedAudio.restoreAfterWebCapture(session, playingAtStart: true)
         XCTAssertEqual(session.calls, [
             .category(.playback, .default, []),
+            .active(true, []),
+            .active(false, .notifyOthersOnDeactivation),
+        ])
+        session.calls.removeAll()
+        session.isOtherAudioPlaying = true
+        try InterruptedAudio.restoreAfterWebCapture(session, playingAtStart: true)
+        XCTAssertEqual(session.calls, [
+            .category(.playback, .default, [.mixWithOthers]),
             .active(true, []),
             .active(false, .notifyOthersOnDeactivation),
         ])

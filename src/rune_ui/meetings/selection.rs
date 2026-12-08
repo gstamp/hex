@@ -1,4 +1,4 @@
-//! Labs › Delete transcript lines: choosing saved turns in the Meetings pane,
+//! Delete transcript lines: choosing saved turns in the Meetings pane,
 //! the selection bar, and the one confirmed request that removes them.
 //!
 //! A displayed turn can cover several published entries; selecting it selects
@@ -19,7 +19,8 @@ use crate::rune_ui::platform::MeetingRequest;
 static SELECT_ICON: Icon = Icon {
     name: "hex-select-lines",
     view: 16.0,
-    body: r#"<path d="M2.5 4.5l1.5 1.5 3-3M2.5 9.5l1.5 1.5 3-3M2.5 14.5l1.5 1.5 3-3M10 5h4M10 10h4M10 15h4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    // Inside the 16 point box, at the weight of the copy and sparkle beside it.
+    body: r#"<path d="M2.5 3.5l1.25 1.25 2.5-2.5M2.5 8l1.25 1.25 2.5-2.5M2.5 12.5l1.25 1.25 2.5-2.5M9.5 3.5H14M9.5 8H14M9.5 12.5H14" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
 /// An unchecked line, before its turn.
@@ -124,11 +125,13 @@ impl Selection {
 
 /// The detail header's way into selection mode.
 pub(super) fn action(p: Paint) -> El {
-    ld::ghost_icon(
+    ld::quiet_action(
         p,
         "meeting-select-lines",
         &SELECT_ICON,
+        None,
         tr("Select lines"),
+        None,
         |ui: &mut Ui, _| ui.meetings.selection.start(),
     )
 }
@@ -255,7 +258,8 @@ pub(super) fn turn_row(p: Paint, index: usize, turn: &Turn, imported: bool, sele
     let mut line = row()
         .key(format!("select-turn{index}"))
         .role("checkbox")
-        .label(if turn.mine { tr("You") } else { tr("Them") })
+        // This row has always been named by track, an import's included.
+        .label(turn.speaker(false))
         .description(turn.text.clone())
         .checked(selected)
         .gap(8.0)

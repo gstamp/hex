@@ -195,6 +195,10 @@ pub struct RecoveringAudioInput {
     /// The resolved microphone last installed, kept while the stream is
     /// closed so a reopen on another device can be told apart.
     resolved_device: Option<(String, Option<String>)>,
+    /// Transport of the last resolved or installed microphone, retained across
+    /// idle closes so Bluetooth auto-release stays active while closed.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    last_transport: Option<super::transport::Transport>,
     active_revision: u64,
     recovery: MicrophoneRecovery,
     replacement: Option<PendingReplacement>,
@@ -232,6 +236,7 @@ impl RecoveringAudioInput {
     ) -> Self {
         let mut input = Self::closed(device_override, selection_revision, selected_device);
         let opened = open_configured_input(&OpenRequest {
+            stereo_hfp: true,
             device_override: device_override.map(str::to_owned),
             selected_device: selected_device.map(str::to_owned),
             fallback: SelectedFallback::Immediate,
@@ -241,6 +246,7 @@ impl RecoveringAudioInput {
             renegotiate_rate: false,
             voice_processing: input.voice_isolation.enabled(),
             voice_processing_fallback: false,
+            allow_direct_airpods: true,
         })
         .and_then(|opened| match opened {
             Opened::Input(input) => Ok(*input),
@@ -279,6 +285,7 @@ impl RecoveringAudioInput {
             selected_device: selected_device.map(str::to_owned),
             voice_isolation: VoiceIsolation::from_enabled(crate::labs::voice_isolation()),
             resolved_device: None,
+            last_transport: None,
             active_revision: selection_revision,
             recovery: MicrophoneRecovery::default(),
             replacement: None,
@@ -289,6 +296,50 @@ impl RecoveringAudioInput {
             route_generation_source: input_route_generation,
             outage: Outage::None,
             retry_warning: None,
+        }
+    }
+
+    /// Starts closed because the configured input resolved to Bluetooth.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn closed_for_bluetooth(
+        device_override: Option<&str>,
+        selection_revision: u64,
+        selected_device: Option<&str>,
+    ) -> Self {
+        let mut input = Self::closed(device_override, selection_revision, selected_device);
+        input.last_transport = Some(super::transport::Transport::Bluetooth);
+        input
+    }
+
+    /// Whether the currently open or last-resolved microphone uses Bluetooth.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) fn is_bluetooth(&self) -> bool {
+        let current = self
+            .input
+            .as_ref()
+            .map_or(self.last_transport, |input| Some(input.transport));
+        current == Some(super::transport::Transport::Bluetooth)
+    }
+
+    /// The stable OS identifier of the currently open or last-resolved
+    /// microphone, kept while the stream is closed so routing can match it.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn device_uid(&self) -> Option<&str> {
+        self.input
+            .as_ref()
+            .and_then(|input| input.uid.as_deref())
+            .or_else(|| {
+                self.resolved_device
+                    .as_ref()
+                    .and_then(|(_, uid)| uid.as_deref())
+            })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_transport_for_test(&mut self, transport: super::transport::Transport) {
+        self.last_transport = Some(transport);
+        if let Some(input) = &mut self.input {
+            input.transport = transport;
         }
     }
 
@@ -356,6 +407,21 @@ impl RecoveringAudioInput {
 
     pub fn request_recovery(&mut self) {
         self.recovery.request_stream_recovery(Instant::now());
+    }
+
+    /// Transitions a failed cold `request_open()` into backed-off stream
+    /// recovery when policy still wants the microphone warm, preventing a
+    /// zero-delay reopen loop.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) fn back_off_open_failure(&mut self, error: &str) {
+        let now = Instant::now();
+        if self.retry_warning.as_deref() != Some(error) {
+            tracing::warn!(%error, "could not open dictation microphone; retrying");
+            self.retry_warning = Some(error.to_owned());
+        }
+        self.outage.record(error.to_owned());
+        self.recovery.request_stream_recovery(now);
+        self.recovery.failed(now);
     }
 
     /// Labs › Voice isolation: while `enabled`, the next open goes through
@@ -428,6 +494,7 @@ impl RecoveringAudioInput {
             }
         });
         self.resolved_device = Some((input.device_name.clone(), input.uid.clone()));
+        self.last_transport = Some(input.transport);
         let had_fallback = self.voice_isolation.is_fallback();
         if device_changed {
             // A different resolved microphone, even one the saved setting
@@ -480,6 +547,13 @@ impl RecoveringAudioInput {
 
     pub fn is_active(&self) -> bool {
         self.is_open() || self.is_opening() || self.is_recovering()
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn has_hardware_pre_roll(&self) -> bool {
+        self.input
+            .as_ref()
+            .is_some_and(AudioInput::has_hardware_pre_roll)
     }
 
     pub fn cancel_open(&mut self) {
@@ -715,6 +789,7 @@ impl RecoveringAudioInput {
         // one open stays raw and the next idle pass restores it.
         let voice_isolation_skipped = self.voice_isolation.enabled() && renegotiate_rate;
         let request = OpenRequest {
+            stereo_hfp: true,
             device_override: self.device_override.clone(),
             selected_device: self.selected_device.clone(),
             fallback: SelectedFallback::AfterRetries,
@@ -724,6 +799,7 @@ impl RecoveringAudioInput {
             renegotiate_rate,
             voice_processing: self.voice_isolation.enabled(),
             voice_processing_fallback: self.voice_isolation.is_fallback() || renegotiate_rate,
+            allow_direct_airpods: true,
         };
         self.route_generation = (self.route_generation_source)();
         let opener = self.opener.clone();

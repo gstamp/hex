@@ -74,6 +74,8 @@ pub(crate) enum ShortcutTarget {
     /// Labs › Model switch shortcut: swaps the dictation model with the
     /// saved other one.
     ModelSwitch,
+    /// Labs › Meeting shortcut: starts or stops recording a meeting.
+    Meeting,
     /// Toggle mode's cancel shortcut.
     Cancel,
 }
@@ -462,7 +464,8 @@ pub(crate) fn run(
         .spawn(crate::linux::login_item::announce_background);
     crate::labs::log_launch();
     // Once, at startup: a Wayland session without wl-copy can record but
-    // never copy or paste, and Settings and `hex status` repeat this warning.
+    // never copy or paste, one where only a missing wtype could paste leaves
+    // Ctrl+V to the person, and Settings and `hex status` repeat this warning.
     crate::linux::paste::missing_wayland_helper().inspect(|warning| tracing::warn!("{warning}"));
     crate::audio::hex_microphone::host_service();
     let launch = AppSettings::load_for_launch();
@@ -530,17 +533,11 @@ pub(crate) fn run(
                 )
             })?
     };
+    host::register_exit_drain(host.clone(), worker, local_api, tray, shutdown);
     let reopen = take_reopen_marker();
     let first = activation.or(reopen.then(Activation::default));
     run_window(&host, requests, first, shutdown);
-    // A window Quit ends the window before the host thread notices, so bound
-    // that wait even if the host is stuck and never arms it.
-    crate::desktop::process_exit::arm_deadline();
-    shutdown.store(true, Ordering::Release);
-    let _ = worker.join();
-    drop(local_api);
-    drop(tray);
-    Ok(())
+    crate::desktop::process_exit::finish_linux()
 }
 
 /// Stores `value` for readers only when it differs from what they last saw.
@@ -571,6 +568,14 @@ fn run_window(
         Ok(Err(error)) => error,
         Err(panic) => panic_reason(panic.as_ref()),
     };
+    // A broken display connection means the session ended. Systemd stops a
+    // supervised Hex; any other quits as `hex quit` does, since it can no
+    // longer paste and would keep the next session's launch out (#3336).
+    if display_connection_lost(&failed) && !linux_service::supervised() {
+        tracing::warn!(%failed, "the desktop session ended; Hex quits");
+        host.quit();
+        return;
+    }
     tracing::error!(%failed, "the Hex window failed; Hex keeps running without it");
     // `hex window show` and `hex status` say so instead of reporting
     // a window that can no longer open (#979).
@@ -578,6 +583,14 @@ fn run_window(
     while !shutdown.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// Whether Rune's running display connection broke with an I/O error (reset,
+/// broken pipe), not a protocol error or a display that never opened.
+fn display_connection_lost(failed: &str) -> bool {
+    failed
+        .strip_prefix("run: the display connection failed: ")
+        .is_some_and(|cause| cause.contains("(os error "))
 }
 
 /// A panic's message, when it carries one.
@@ -1215,26 +1228,7 @@ impl LinuxDesktopHost {
                 if canceled.load(Ordering::Acquire) {
                     return Err(color_eyre::eyre::eyre!("Shortcut edit canceled"));
                 }
-                save_with(|settings| {
-                    let binding = HotkeyBinding::from(&binding);
-                    match target {
-                        ShortcutTarget::Dictation => settings.dictation_hotkey = binding,
-                        ShortcutTarget::PasteLast => settings.paste_last_hotkey = Some(binding),
-                        ShortcutTarget::Capture => settings.capture.hotkey = binding,
-                        ShortcutTarget::RawDictation => {
-                            settings.raw_dictation_hotkey = Some(binding)
-                        }
-                        ShortcutTarget::TypedText => settings.typed_text_hotkey = Some(binding),
-                        ShortcutTarget::TerminalPaste => {
-                            settings.terminal_paste_hotkey = Some(binding)
-                        }
-                        ShortcutTarget::SecondDictation => {
-                            settings.second_dictation_hotkey = Some(binding)
-                        }
-                        ShortcutTarget::ModelSwitch => settings.model_switch_hotkey = Some(binding),
-                        ShortcutTarget::Cancel => settings.cancel_hotkey = binding,
-                    }
-                })
+                save::save_shortcut(target, HotkeyBinding::from(&binding))
             }));
             return;
         }
@@ -1313,7 +1307,7 @@ impl LinuxDesktopHost {
                 self.supersede_automatic();
             }
         }
-        if let Some(choice) = self.keyboard_switcher.take_due(Instant::now()) {
+        if let Some(choice) = self.keyboard_switcher.take_due_when_idle(Instant::now()) {
             let selection = crate::transcription::models::TranscriptionSelection {
                 language: choice.language,
                 ..self.settings.transcription_for_model(choice.model)
@@ -1565,6 +1559,25 @@ mod tests {
                 .hud_limitation
                 .is_some_and(|why| why.contains("Invalid surface"))
         );
+    }
+
+    #[test]
+    fn only_a_broken_display_connection_ends_the_session() {
+        assert!(display_connection_lost(
+            "run: the display connection failed: Connection reset by peer (os error 104)"
+        ));
+        assert!(display_connection_lost(
+            "run: the display connection failed: Broken pipe (os error 32)"
+        ));
+        // A protocol error is Hex's window misbehaving; dictation keeps going.
+        assert!(!display_connection_lost(
+            "run: the display connection failed: Protocol error 2 on object wl_surface@7"
+        ));
+        // No display at launch, or a window that never opened.
+        assert!(!display_connection_lost(
+            "event loop: no display (os error 111)"
+        ));
+        assert!(!display_connection_lost("Invalid surface"));
     }
 
     #[test]

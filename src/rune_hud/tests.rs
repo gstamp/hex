@@ -12,6 +12,10 @@ fn dot_uniform_layout_matches_wgsl() {
     assert_eq!(std::mem::offset_of!(DotUniforms, plate_layout), 144);
     assert_eq!(std::mem::offset_of!(DotUniforms, island), 160);
     assert_eq!(std::mem::offset_of!(DotUniforms, field), 176);
+    assert_eq!(std::mem::offset_of!(DotUniforms, ears), 192);
+    assert_eq!(std::mem::offset_of!(DotUniforms, glass), 208);
+    assert_eq!(std::mem::offset_of!(DotUniforms, wing), 224);
+    assert_eq!(std::mem::size_of::<DotUniforms>() % 16, 0);
 }
 
 #[test]
@@ -875,6 +879,10 @@ fn hud(shown: bool) -> Hud {
     };
     Hud {
         model: IndicatorModel::new(dot_scope::lab(), Instant::now()),
+        classic: classic::ClassicModel::new(Instant::now()),
+        in_classic: false,
+        #[cfg(target_os = "macos")]
+        was_classic: false,
         drawn: None,
         layout: Layout::default(),
         position: IndicatorPosition::Top,
@@ -882,6 +890,7 @@ fn hud(shown: bool) -> Hud {
         presence,
         #[cfg(target_os = "macos")]
         shown: Arc::new(AtomicBool::new(shown)),
+        hover: hover_lock::HoverState::default(),
         reduce: false,
         animating: Arc::new(AtomicBool::new(false)),
         #[cfg(not(target_os = "macos"))]
@@ -1113,4 +1122,521 @@ fn a_frame_drawn_since_the_last_poll_keeps_the_timer_armed() {
     hud.last_drawn = Some(Instant::now() - RESHOW_AFTER - Duration::from_millis(1));
     windows_pacing::poll(&mut hud, 0.0, &mut rune::Tx::default());
     assert!(!hud.armed, "no frame since the last poll, and a stale one");
+}
+
+struct ResetLiquidGlassLab;
+
+impl Drop for ResetLiquidGlassLab {
+    fn drop(&mut self) {
+        crate::labs::apply(&crate::app_settings::LabsSettings::default());
+        hover_lock::set_pointer_over_hud(false);
+    }
+}
+
+#[test]
+fn default_off_uniforms_wake_and_hover_gate_match_stock_hud() {
+    let _reset = ResetLiquidGlassLab;
+    crate::labs::apply(&crate::app_settings::LabsSettings::default());
+    assert!(!crate::labs::liquid_glass_hud());
+
+    let start = Instant::now();
+    let mut hud = hud(true);
+    hud.model = IndicatorModel::new(Tuning::default(), start);
+    hud.model.handle(HudEvent::Started, start, false);
+    hud.model.handle(HudEvent::Holding(true), start, false);
+    let frame = hud
+        .model
+        .step(start + Duration::from_millis(100), 0.1, false);
+    hud.drawn = Some(frame.clone());
+
+    assert!(hud.model.is_holding());
+    assert!(
+        !hud.can_hover_lock(),
+        "hover lock stays off while lab is off"
+    );
+    hud.set_hovered(true);
+    assert!(!hud.hover.hovered);
+    assert!(!pointer_over_hud());
+    assert_eq!(hud.hover.input_mode, rune::OverlayInput::None);
+
+    let target = Target::whole((640, 256), 2.0);
+    let stock = DotUniforms::new(&frame, Layout::default(), target);
+    let off = DotUniforms::new_with_hud(&frame, Layout::default(), target, false, 0.0);
+    assert_eq!(bytes(&stock), bytes(&off));
+    assert_eq!(off.field[3], 0.0);
+    assert_eq!(off.glass, [0.0; 4]);
+    assert_eq!(off.wing, [0.0; 4]);
+}
+
+#[test]
+fn liquid_glass_starts_crisp_and_keeps_processing_and_island_stock() {
+    let start = Instant::now();
+    let tuning = Tuning::default();
+    // A tuning saved by a build that had wake and bevel choices still loads.
+    let saved: Tuning =
+        serde_json::from_str(r#"{"juice":"Coalesce","glass_bevel":0.9,"columns":40.0}"#).unwrap();
+    assert_eq!(
+        saved,
+        Tuning {
+            columns: 40.0,
+            ..tuning
+        }
+    );
+
+    // 1. A crisp start lands the capsule sharp within a few frames with its
+    //    whole field live, where stock is still fading in behind a sweep.
+    let mut stock = IndicatorModel::new(tuning, start);
+    let mut crisp = IndicatorModel::new(tuning, start);
+    stock.handle(HudEvent::Started, start, false);
+    crisp.handle(HudEvent::Started, start, false);
+    let t1 = start + Duration::from_millis(60);
+    let f_stock = stock.step_with_start(t1, 0.06, false, false);
+    let f_crisp = crisp.step_with_start(t1, 0.06, false, true);
+    assert!(f_crisp.pose.opacity > 0.9 && f_stock.pose.opacity < 0.7);
+    assert!(f_crisp.pose.softness < 0.3 && f_stock.pose.softness > 1.0);
+    assert!(f_crisp.pose.scale > 0.99);
+    assert_eq!(f_crisp.pose.grid, 1.0, "the whole field shows at once");
+    assert!(f_stock.pose.grid < 1.0, "stock sweeps it in");
+    assert_eq!(
+        f_crisp.pose.width, f_stock.pose.width,
+        "and widens as stock"
+    );
+
+    // Entering Processing directly from rest is bit-for-bit identical whether
+    // the start is crisp or not, and so is processing after a recording.
+    let mut proc_stock = IndicatorModel::new(tuning, start);
+    let mut proc_crisp = IndicatorModel::new(tuning, start);
+    proc_stock.handle(HudEvent::Submitted { job_id: 1 }, start, false);
+    proc_crisp.handle(HudEvent::Submitted { job_id: 1 }, start, false);
+    for n in 1..=30 {
+        let now = start + Duration::from_secs_f32(n as f32 / 60.0);
+        let ps = proc_stock.step_with_start(now, 1.0 / 60.0, false, false);
+        let pc = proc_crisp.step_with_start(now, 1.0 / 60.0, false, true);
+        assert_eq!(ps.dots, pc.dots, "Processing stays 100% stock monochrome");
+        assert_eq!(ps.pose, pc.pose);
+    }
+    let mut now = t1;
+    for _ in 0..360 {
+        now += Duration::from_secs_f32(1.0 / 60.0);
+        stock.step_with_start(now, 1.0 / 60.0, false, false);
+        crisp.step_with_start(now, 1.0 / 60.0, false, true);
+    }
+    stock.handle(HudEvent::Submitted { job_id: 1 }, now, false);
+    crisp.handle(HudEvent::Submitted { job_id: 1 }, now, false);
+    let ps = stock.step_with_start(now + Duration::from_millis(200), 0.2, false, false);
+    let pc = crisp.step_with_start(now + Duration::from_millis(200), 0.2, false, true);
+    // The capsule settled by a different road, so to a float's last bits.
+    let settled = |pose: dot_scope::Pose| dot_scope::Pose {
+        opacity: (pose.opacity * 1e4).round(),
+        scale: (pose.scale * 1e4).round(),
+        softness: (pose.softness * 1e4).round(),
+        reveal: (pose.reveal * 1e4).round(),
+        ..pose
+    };
+    assert_eq!(settled(ps.pose), settled(pc.pose));
+    for (a, b) in ps.dots.iter().zip(pc.dots.iter()) {
+        assert!(a[0].abs_diff(b[0]) <= 32, "{a:?} vs {b:?}");
+    }
+
+    // A cancelled crisp recording still eases out as stock: landing is how
+    // it arrives, never a floor under its opacity.
+    let mut gone_stock = IndicatorModel::new(tuning, start);
+    let mut gone_crisp = IndicatorModel::new(tuning, start);
+    for model in [&mut gone_stock, &mut gone_crisp] {
+        model.handle(HudEvent::Started, start, false);
+    }
+    let mut now = start;
+    for _ in 0..60 {
+        now += Duration::from_secs_f32(1.0 / 60.0);
+        gone_stock.step_with_start(now, 1.0 / 60.0, false, false);
+        gone_crisp.step_with_start(now, 1.0 / 60.0, false, true);
+    }
+    gone_stock.handle(HudEvent::Cancelled, now, false);
+    gone_crisp.handle(HudEvent::Cancelled, now, false);
+    let mut faded = (1.0_f32, 1.0_f32);
+    for _ in 0..6 {
+        now += Duration::from_secs_f32(1.0 / 60.0);
+        faded = (
+            gone_stock
+                .step_with_start(now, 1.0 / 60.0, false, false)
+                .pose
+                .opacity,
+            gone_crisp
+                .step_with_start(now, 1.0 / 60.0, false, true)
+                .pose
+                .opacity,
+        );
+    }
+    assert!(faded.1 < 0.95, "a crisp recording fades out: {faded:?}");
+    assert!((faded.0 - faded.1).abs() < 0.02, "as stock does: {faded:?}");
+
+    // 2. The glass uniforms carry the smoked body, the hairline's knobs, no
+    //    glow, and the right wing, while a notch island keeps its transparent
+    //    plate and stock uniforms.
+    let target = Target::whole((640, 256), 2.0);
+    let glass = DotUniforms::new_with_hud(
+        &f_crisp,
+        Layout::default(),
+        target,
+        true,
+        hover_lock::SINGLE_WING,
+    );
+    assert_eq!(glass.field[3], 1.0);
+    assert_eq!(glass.glass, [0.5, 0.5, 0.0, 0.5]);
+    assert_eq!(glass.glow, 0.0, "glass keeps its body one calm colour");
+    assert_eq!(glass.plate[3], tuning.glass_tint);
+    assert!((glass.width - (f_crisp.pose.width + hover_lock::SINGLE_WING)).abs() < 1e-4);
+    assert!((glass.wing[0] + hover_lock::SINGLE_WING * 0.5).abs() < 1e-4);
+    assert!((glass.wing[1] - f_crisp.pose.width * 0.5).abs() < 1e-4);
+
+    let island_layout = place_on(
+        &macbook(),
+        Tuning {
+            placement: dot_scope::Placement::Notch,
+            ..tuning
+        },
+    )
+    .layout;
+    let island_glass = DotUniforms::new_with_hud(&f_crisp, island_layout, target, true, 28.0);
+    assert_eq!(island_glass.plate[3], 0.0, "island plate stays transparent");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_hover_lock_transitions_to_submit_and_guards_double_click() {
+    let _reset = ResetLiquidGlassLab;
+    crate::labs::apply(&crate::app_settings::LabsSettings {
+        liquid_glass_hud: true,
+        ..Default::default()
+    });
+    assert!(crate::labs::liquid_glass_hud());
+
+    let start = Instant::now();
+    let mut hud = hud(true);
+    let placed = place_on(&studio_display(), Tuning::default());
+    hud.layout = placed.layout;
+    hud.set_placed(placed);
+    hud.model = IndicatorModel::new(Tuning::default(), start);
+    hud.model.handle(HudEvent::Started, start, false);
+    hud.model.handle(HudEvent::DemoVoice, start, false);
+    hud.model.handle(HudEvent::Holding(true), start, false);
+    for n in 1..=20 {
+        let now = start + Duration::from_millis(n * 16);
+        hud.drawn = Some(hud.model.step_with_start(now, 0.016, false, true));
+    }
+    assert!(hud.can_hover_lock());
+    assert!(hud.model.is_holding());
+
+    // Pointer far from the pill keeps OverlayInput::None.
+    let far = (placed.top_left.0 + 10.0, placed.top_left.1 - 120.0);
+    assert!(!hud.sync_pointer_hover(Some(far)));
+    assert_eq!(hud.hover.input_mode, rune::OverlayInput::None);
+    assert!(!pointer_over_hud());
+
+    // Pointer entering the pill arms OverlayInput::Regions and hover.
+    let over_pill = (
+        placed.top_left.0 + f64::from(WINDOW.0) * 0.5,
+        placed.top_left.1 - f64::from(WINDOW.1) * 0.5 - f64::from(placed.layout.center[1]),
+    );
+    assert!(hud.sync_pointer_hover(Some(over_pill)));
+    assert_eq!(hud.hover.input_mode, rune::OverlayInput::Regions);
+    assert!(hud.hover.hovered);
+    assert!(pointer_over_hud());
+
+    // Clicking Lock flips holding -> hands-free and keeps hover open for Submit.
+    hud.lock_active();
+    assert!(!hud.model.is_holding());
+    assert!(hud.model.is_hands_free());
+    assert!(hud.can_hover_lock());
+
+    // Immediate second click inside SUBMIT_GUARD is ignored so double-click never submits early.
+    hud.submit_active();
+    assert!(
+        hud.model.is_hands_free(),
+        "SUBMIT_GUARD ignores immediate second click"
+    );
+
+    // Once SUBMIT_GUARD elapses, Submit finishes the hands-free demo and disarms hover.
+    hud.hover.locked_at =
+        Some(Instant::now() - hover_lock::SUBMIT_GUARD - Duration::from_millis(10));
+    hud.submit_active();
+    assert!(!hud.hover.hovered);
+    assert_eq!(hud.hover.input_mode, rune::OverlayInput::None);
+    assert!(!pointer_over_hud());
+}
+
+#[test]
+fn dismiss_clears_animating_and_hidden_hud_never_requests_frames() {
+    let mut h = hud(false);
+    h.animating.store(true, Ordering::Release);
+    h.set_presence(HudPresence::shown());
+    assert!(wants_frame(
+        h.animating.load(Ordering::Acquire),
+        h.is_shown()
+    ));
+
+    h.hide();
+    assert!(!h.is_shown());
+    assert!(
+        !h.animating.load(Ordering::Acquire),
+        "dismiss must clear animating so an off/hidden HUD never pins the 16 ms pump"
+    );
+    assert!(!wants_frame(true, false));
+}
+
+struct ResetClassicLab;
+
+impl Drop for ResetClassicLab {
+    fn drop(&mut self) {
+        crate::labs::apply(&crate::app_settings::LabsSettings::default());
+        hover_lock::set_pointer_over_hud(false);
+    }
+}
+
+#[test]
+fn classic_indicator_lab_gates_plate_height_and_hover_lock_cleanly() {
+    let _reset = ResetClassicLab;
+    crate::labs::apply(&crate::app_settings::LabsSettings::default());
+    assert!(!crate::labs::classic_indicator());
+    assert_eq!(plate_height(), dot_scope::PLATE_HEIGHT);
+
+    crate::labs::apply(&crate::app_settings::LabsSettings {
+        classic_indicator: true,
+        liquid_glass_hud: true,
+        ..Default::default()
+    });
+    assert!(crate::labs::classic_indicator());
+    assert_eq!(plate_height(), classic::CAPSULE_HEIGHT);
+
+    let start = Instant::now();
+    let mut hud = hud(true);
+    hud.handle(HudEvent::Started);
+    hud.handle(HudEvent::Holding(true));
+    hud.drawn = Some(
+        hud.model
+            .step(start + Duration::from_millis(100), 0.1, false),
+    );
+    assert!(
+        !hud.can_hover_lock(),
+        "classic slim capsule stays click-through even when Liquid Glass HUD is also on"
+    );
+}
+
+#[test]
+fn classic_indicator_renders_red_bar_white_beam_and_blue_violet_orb_on_gpu() {
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let Some(adapter) = block_on(instance.request_adapter(&Default::default())).ok() else {
+        eprintln!("skipping classic GPU render test: no GPU adapter");
+        return;
+    };
+
+    let render_with = |use_immediates: bool| -> Vec<Vec<[u8; 4]>> {
+        let features = if use_immediates {
+            adapter.features() & Painter::FEATURES
+        } else {
+            wgpu::Features::empty()
+        };
+        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: features,
+            required_limits: wgpu::Limits {
+                max_immediate_size: if features.is_empty() {
+                    0
+                } else {
+                    adapter.limits().max_immediate_size
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        }))
+        .unwrap();
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let painter = Painter::new(&device, format);
+        let scale = 2.0_f32;
+        let size = (
+            (CAPTURE_DOT_WINDOW.0 * scale) as u32,
+            (CAPTURE_DOT_WINDOW.1 * scale) as u32,
+        );
+        let extent = wgpu::Extent3d {
+            width: size.0,
+            height: size.1,
+            depth_or_array_layers: 1,
+        };
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        let row = (size.0 * 4).div_ceil(256) * 256;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(row * size.1),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let target = Target::whole(size, scale);
+
+        let start = Instant::now();
+        let mut model = classic::ClassicModel::new(start);
+        model.handle(&HudEvent::Started, start, false);
+        let mut quiet = model.step(start, 1.0 / 60.0, false);
+        for n in 1..=45 {
+            quiet = model.step(start + Duration::from_millis(n * 16), 1.0 / 60.0, false);
+        }
+
+        let mut loud = quiet;
+        for n in 46..=75 {
+            let now = start + Duration::from_millis(n * 16);
+            model.handle(
+                &HudEvent::Meter {
+                    average: 0.18,
+                    peak: 0.65,
+                },
+                now,
+                false,
+            );
+            loud = model.step(now, 1.0 / 60.0, false);
+        }
+
+        let sub_at = start + Duration::from_millis(1300);
+        model.handle(&HudEvent::Submitted { job_id: 1 }, sub_at, false);
+        model.handle(&HudEvent::Transcribing { job_id: 1 }, sub_at, false);
+        let mut transcribing = loud;
+        for n in 1..=25 {
+            transcribing = model.step(sub_at + Duration::from_millis(n * 16), 1.0 / 60.0, false);
+        }
+
+        let proc_at = sub_at + Duration::from_millis(500);
+        model.handle(&HudEvent::Processing { job_id: 1 }, proc_at, false);
+        let mut processing = transcribing;
+        for n in 1..=25 {
+            processing = model.step(proc_at + Duration::from_millis(n * 16), 1.0 / 60.0, false);
+        }
+
+        let island_layout = place_on(
+            &macbook(),
+            Tuning {
+                placement: dot_scope::Placement::Notch,
+                ..Tuning::default()
+            },
+        )
+        .layout;
+
+        let cases = [
+            (quiet, Layout::default()),
+            (loud, Layout::default()),
+            (transcribing, Layout::default()),
+            (processing, Layout::default()),
+            (loud, island_layout),
+        ];
+
+        cases
+            .into_iter()
+            .map(|(frame, layout)| {
+                let mut encoder = device.create_command_encoder(&Default::default());
+                let uniforms = painter.write_classic(&frame, layout, target, |buffer, data| {
+                    queue.write_buffer(buffer, 0, data)
+                });
+                painter.draw_classic(&mut encoder, &view, &uniforms);
+                encoder.copy_texture_to_buffer(
+                    texture.as_image_copy(),
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &readback,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(row),
+                            rows_per_image: None,
+                        },
+                    },
+                    extent,
+                );
+                queue.submit([encoder.finish()]);
+                readback
+                    .slice(..)
+                    .map_async(wgpu::MapMode::Read, |result| result.unwrap());
+                device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                let mapped = readback.slice(..).get_mapped_range().unwrap();
+                let cx = size.0 / 2;
+                let cy = size.1 / 2;
+                let px = |x: u32, y: u32| -> [u8; 4] {
+                    let off = (y * row + x * 4) as usize;
+                    [
+                        mapped[off],
+                        mapped[off + 1],
+                        mapped[off + 2],
+                        mapped[off + 3],
+                    ]
+                };
+                let samples = vec![
+                    px(0, 0),
+                    px(cx, cy),
+                    px(cx, cy - 1),
+                    px(cx + 40, cy), // +20 pt (inside 56 pt bar, outside 16 pt orb)
+                    px(cx, 4),       // inside top notch island when placed in notch
+                ];
+                drop(mapped);
+                readback.unmap();
+                samples
+            })
+            .collect()
+    };
+
+    let imm = render_with(true);
+    let buf = render_with(false);
+    for (a, b) in imm.iter().flatten().zip(buf.iter().flatten()) {
+        for ch in 0..4 {
+            assert!(
+                a[ch].abs_diff(b[ch]) <= 1,
+                "immediates vs buffer mismatch: {a:?} vs {b:?}"
+            );
+        }
+    }
+
+    // 0: Quiet recording bar -> warm red capsule across 56 pt width, transparent corner.
+    assert_eq!(imm[0][0][3], 0, "window corner stays transparent");
+    assert!(
+        imm[0][1][0] > 110 && imm[0][1][1] < 40 && imm[0][1][3] > 245,
+        "warm red center: {:?}",
+        imm[0][1]
+    );
+    assert!(
+        imm[0][3][0] > 110 && imm[0][3][3] > 245,
+        "+20 pt is inside the 56 pt bar: {:?}",
+        imm[0][3]
+    );
+
+    // 1: Loud speech -> white core beam lifts G and B channels along the beam line.
+    assert!(
+        imm[1][2][0] > 220 && imm[1][2][1] > 100 && imm[1][2][2] > 100,
+        "white beam lights up on speech: {:?}",
+        imm[1][2]
+    );
+
+    // 2: Transcribing -> 16 × 16 pt blue orb; +20 pt is now outside the orb!
+    assert!(
+        imm[2][1][2] > imm[2][1][0] * 2 && imm[2][1][3] > 245,
+        "blue transcribing orb: {:?}",
+        imm[2][1]
+    );
+    assert!(
+        imm[2][3][3] < 15,
+        "+20 pt is outside the 16 pt orb: {:?}",
+        imm[2][3]
+    );
+
+    // 3: Post-processing -> violet orb (strong blue + red, low green).
+    assert!(
+        imm[3][1][2] > 70 && imm[3][1][0] > 30 && imm[3][1][0] > imm[3][1][1] * 2,
+        "violet post-processing orb: {:?}",
+        imm[3][1]
+    );
+
+    // 4: Notch island -> solid black at top of notch (`a == 255`, `rgb == 0`).
+    assert_eq!(imm[4][4], [0, 0, 0, 255], "notch island top is solid black");
 }

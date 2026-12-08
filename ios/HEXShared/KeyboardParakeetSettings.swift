@@ -49,7 +49,7 @@ nonisolated struct KeyboardParakeetSettings {
 
     private let defaults: UserDefaults?
 
-    init(defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)) {
+    init(defaults: UserDefaults? = KeyboardBridge.sharedDefaults) {
         self.defaults = defaults
     }
 
@@ -214,7 +214,7 @@ nonisolated struct KeyboardParakeetNotice {
 
     private let defaults: UserDefaults?
 
-    init(defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)) {
+    init(defaults: UserDefaults? = KeyboardBridge.sharedDefaults) {
         self.defaults = defaults
     }
 
@@ -246,14 +246,14 @@ nonisolated struct KeyboardParakeetNotice {
 }
 
 /// How much memory Parakeet needs in the keyboard, measured in Hex's keyboard on an iPhone 17 Pro
-/// on iOS 27.2, whose keyboard limit is 177 MB. The Neural Engine's copy of the model (468 MB for
-/// V2, 607 MB for Ultra) is outside the footprint iOS limits; what counts:
+/// on iOS 27.2 with FluidAudio 0.15.5 (re-measure on a physical iPhone on 0.18.5), whose keyboard
+/// limit is 177 MB. The Neural Engine's copy of the model (468 MB for V2, 607 MB for Ultra on
+/// 0.15.5) is outside the footprint iOS limits; what counts:
 /// - Hex's keyboard records at up to 91 MB with the model loaded: over twenty dictations in one
 ///   keyboard process, recordings started at 74.7–78.0 MB through the ninth and at 87.9–91.4 MB
 ///   after (56 MB for a first dictation, and with Apple's speech recognition throughout).
 /// - V2's first transcription rose 16 MB above the recording; Ultra's rose 9 MB, so both use
-///   V2's numbers. The first load, compiling, rose 42 MB in an idle probe keyboard
-///   (`~/dev/experiments/2026-11-22-hex-keyboard-asr/native`).
+///   V2's numbers. The first load, compiling, rose 42 MB in an idle probe keyboard.
 /// - FluidAudio reads the whole recording into memory before it transcribes (the 48 kHz file as
 ///   floats, a copy of it and the 16 kHz result, `AudioConverter.resampleAudioFile`): 7.9 MB
 ///   for 18.9 s of audio in Hex's keyboard, about 0.42 MB a second, counted at 0.5.

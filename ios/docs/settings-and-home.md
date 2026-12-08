@@ -8,22 +8,32 @@ and every `--snap-state` scene the app and the keyboard render.
 ## Settings (`ContentView`, `HEXMobile/Settings/`)
 
 Home fits one screen: the
-Hex header, one status line ("Ready" with a check, or "Finish setup · 1 step ›"),
+Hex header (with "Ready" or "Finish setup ›" on the right, swapping with the recording and warm-mic pills),
 Dictate, and four rows that each open a short page, then **iOS Settings ↗**
 (Hex's page in iOS Settings), **Run setup again** and **What's new** (see
 [What's new](#whats-new)), and last **Privacy
 policy**, **Support**, **Send feedback** (only in a build with a report key; see
-[Send feedback](#send-feedback)) and **Acknowledgements**. Privacy policy (App Review
-5.1.1(i)) and Support open in Safari inside Hex (`HexLinks`, one base URL:
-`https://dev.anoma.ly/hex` until the production site serves
-`anoma.ly/hex/privacy`). Each row has a one-line description at most. While Home or its
+[Send feedback](#send-feedback)), **Rate Hex on the App Store** and **Hex for Mac, Windows &
+Linux** (the desktop app, at `https://anoma.ly/hex`), then **Acknowledgements**.
+After 10 completed dictations (counted silently in the App Group under
+`successful_dictation_count`), the container app invokes Apple's native StoreKit review
+prompt at most once per `CFBundleShortVersionString` on a calm Home open (never inside the
+keyboard extension, onboarding, a link handoff, or active dictation). Privacy policy (App Review
+5.1.1(i)) and Support open in Safari inside Hex (`HexLinks`, base URL
+`https://anoma.ly/hex`). Each row has a one-line description at most. While Home or its
 setup sheet shows (and Hex is active), Home reads the setup state once a second
 (`KeyboardSetupMonitor.refresh`), as well as when Hex comes to the foreground and when the
 keyboard reports Full Access, so a change made with Hex still in front (the keyboard's Allow
 Paste flag in one of Hex's own fields, a keyboard added from Settings beside Hex in iPad
 Split View) shows within a second; on a Settings page it doesn't run. Home's speech model
 card opens Settings › Dictation at Speech model in keyboard; the page opened from Home's
-list starts at the top. The pages, one file each in `HEXMobile/Settings/`
+list starts at the top.
+
+In a wide window (a regular width: the iPhone Duo unfolded, an iPad) Home is two columns
+from the top: the header, Dictate, its transcript and model cards on the left; the four pages
+and every link below them on the right. The Settings pages keep one column, 680 pt wide,
+each page's title lined up with its cards' leading edge. An iPhone (compact width) keeps its
+500 pt column everywhere. The pages, one file each in `HEXMobile/Settings/`
 (`DictationSettingsPage`, `KeyboardSettingsPage`, `PrivacySettingsPage`,
 `ExperimentsSettingsPage`):
 
@@ -52,7 +62,8 @@ list starts at the top. The pages, one file each in `HEXMobile/Settings/`
   **Typing**, only while Full is chosen, Auto-capitalization, Autocorrect (with Spatial
   autocorrect below it while it's on), Swipe typing, Suggest swear words and Vocabulary (Hex's
   custom vocabulary list, how many words it holds); under **Feedback**, Key pop-ups (Full
-  only), Haptics (the dictation bar uses it too; Strength below it while it's on: Light, the
+  only), Animate suggestions (Full only; off, the strip's words fade rather than spring into
+  place), Haptics (the dictation bar uses it too; Strength below it while it's on: Light, the
   default until you choose, Medium or Strong; choosing one plays a key tick at it), Emoji key,
   Emoji suggestions (Full only; the strip's emoji, with or without the key) and Clear emoji
   history while either is on, which asks first; and a field to try the keyboard in.
@@ -62,14 +73,22 @@ list starts at the top. The pages, one file each in `HEXMobile/Settings/`
   Send feedback sends and when (only in a build with a report key).
 - **Labs**, in four groups: **Dictation**: Two-language dictation, Voice isolation and Clean up with Apple Intelligence;
   **Languages**: Hinglish (Hindi in Latin letters), Greeklish (Greek in Latin letters),
-  Korean keyboard (두벌식), Swipe typing in more languages and German spatial autocorrect
+  Korean keyboard (두벌식), Swipe typing in more languages (on until turned off) and German spatial autocorrect
   (greyed, its value kept, unless Autocorrect and Spatial autocorrect are on); **Keyboard
   layout**: Comma and period keys, Dvorak punctuation keys, Quick accents, ABC under the
   emoji key, Key colors (its Color menu below the switch while it's on) and Join the
   keyboard when unfolded (only on a foldable iPhone, `FullKeyboardView.isFoldable`);
-  **Typing**: Adaptive touch (its status and Reset touch learning below the switch),
-  Two-thumb selection, Delete swiped words letter by letter, Hide word suggestions, Emoji
-  shortcodes and Learn each language separately. 21 switches, 20 on an iPhone that doesn't fold.
+  **Typing**: Smart context autocorrect (on until turned off on 6 GB+ iPhones, where the app
+  auto-downloads its typing model over Wi-Fi; below it while it is on, or while its model is
+  on the iPhone: where the model stands and Download, Cancel, Try again or Remove; greyed,
+  with "Needs an iPhone with 6 GB of memory", where it can't run), Adaptive touch (on until
+  turned off; below it while it is on, its status, Shift key targets — on until turned off —
+  and Reset touch learning), Two-thumb selection, Trackpad haptics (on until turned off),
+  Steadier key haptics (on until turned off), Delete swiped words letter by letter, Hide word
+  suggestions, Emoji shortcodes and Learn each language separately. Six Labs switches are on
+  until turned off for new/unset users while preserving any explicit stored off choice:
+  Adaptive touch, Shift key targets, Smart context autocorrect, Swipe typing in more
+  languages, Trackpad haptics, and Steadier key haptics.
   Last, **Send feedback**, for testers to say how an experiment went (only with a report key).
 
 Simulator scenes: `--snap-state settings-home` (ready), `settings-whats-new` (Home with What's new open), `setup` (keyboard
@@ -82,7 +101,8 @@ dictation and no keyboard limit, so nothing downloads),
 Dictation › Model with that model picked and its download in that state; waiting wants
 `--simulate-cellular`, which makes Hex read the connection as off Wi-Fi). Each settings scene writes
 its page's switches to the App Group: off by default, on with `-on`; switches that are
-on by default (Spatial autocorrect, Swipe typing, Emoji key, Emoji suggestions) stay on.
+on by default (Spatial autocorrect, Swipe typing, Emoji key, Emoji suggestions) stay on,
+except the default-on Labs switches, written off without `-on` so Labs renders as before.
 `-end` starts the page scrolled to the bottom. `settings-privacy-confirm`
 opens Record typing logs' consent dialog. `--experiment-keyboard-themes` turns
 Key colors on, and `--keyboard-theme automatic|black|white|navy|forest|ember|burgundy`

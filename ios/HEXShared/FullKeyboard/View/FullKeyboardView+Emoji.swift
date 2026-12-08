@@ -63,7 +63,8 @@ extension FullKeyboardView {
         typingLog?.ui("emoji_open")
         dismissStyleMenu()
         plane.cancelAllTouches()
-        let panel = EmojiPanelView(library: library, usage: makeEmojiUsage())
+        let panel = EmojiPanelView(library: library, usage: currentEmojiUsage)
+        panel.lettersTitle = engine.language.lettersKeyLabel
         panel.palette = palette
         panel.showsKeyPopups = engine.showsKeyPopups
         panel.onKeyDown = { [weak self] in self?.keyFeedback() }
@@ -90,7 +91,7 @@ extension FullKeyboardView {
     /// The row's suggestions for the text before the cursor and your use, and the grid's
     /// Frequently used.
     func fillEmojiPanel() {
-        emojiPanel?.fill(before: routedTarget.document.documentContextBeforeInput)
+        emojiPanel?.fill(before: engine.typingContext ?? routedTarget.document.documentContextBeforeInput)
     }
 
     func closeEmojiPanel() {
@@ -131,7 +132,7 @@ extension FullKeyboardView {
     /// An emoji picked from the strip: counted like one from the panel.
     func recordEmojiUse(_ emoji: String) {
         guard let library = emojiLibrary, let entry = library.entryByEmoji[emoji] else { return }
-        makeEmojiUsage().record(library.entries[entry].emoji)
+        currentEmojiUsage.record(library.entries[entry].emoji)
     }
 
     // MARK: - Shortcodes (Settings › Labs; EmojiShortcode)
@@ -156,7 +157,7 @@ extension FullKeyboardView {
               let before = engine.typingContext ?? engine.textBefore,
               let token = EmojiShortcode.token(before: before) else { return nil }
         guard let library = loadEmojiLibrary() else { return nil }
-        let usage = makeEmojiUsage()
+        let usage = currentEmojiUsage
         let entries = EmojiShortcode.matches(
             token: token,
             library: library,
@@ -180,7 +181,7 @@ extension FullKeyboardView {
               let token = EmojiShortcode.token(before: engine.typingContext ?? engine.textBefore),
               let library = loadEmojiLibrary(),
               let entry = library.entryByEmoji[suggestion.replacement] else { return false }
-        let usage = makeEmojiUsage()
+        let usage = currentEmojiUsage
         let matches = EmojiShortcode.matches(
             token: token,
             library: library,
@@ -203,7 +204,7 @@ extension FullKeyboardView {
               emojiPanel == nil, allowsEmojiShortcodes,
               let text, EmojiShortcode.token(before: text) != nil,
               let library = loadEmojiLibrary() else { return nil }
-        let usage = makeEmojiUsage()
+        let usage = currentEmojiUsage
         guard let completion = EmojiShortcode.completion(
             before: text,
             library: library,
@@ -250,7 +251,7 @@ extension FullKeyboardView {
         results.renderer = panel.glyphs
         results.palette = palette
         results.fontSize = panel.rowFontSize
-        results.emptyText = "No emoji"
+        results.emptyText = String(localized: "No emoji")
         results.onPick = { [weak self] index in
             guard let self, index < self.emojiResultEntries.count, let panel = self.emojiPanel else { return }
             self.keyFeedback()
@@ -316,6 +317,7 @@ extension FullKeyboardView {
             panel.frame = routedTarget.isSearching ? content : bounds
             panel.metrics = m
             panel.horizontalInset = layout.horizontalInset
+            panel.lettersTitle = layout.language.lettersKeyLabel
             // The panel covers the keyboard while it shows, so the emoji key's keycap sits in
             // it at the plane's frame (the lift is zero then); the ABC experiment puts the
             // panel's ABC under it. Searching lifts the panel and hides it, and shows ABC
@@ -338,10 +340,10 @@ extension FullKeyboardView {
     func emojiForFinishedWord() -> [KeyboardSuggestion] {
         guard showsEmojiSuggestions, emojiPanel == nil, !routedTarget.isSearching,
               engine.target.autocorrectionType != .no else { return [] }
-        let before = routedTarget.document.documentContextBeforeInput
+        let before = engine.typingContext ?? routedTarget.document.documentContextBeforeInput
         guard let before, before.hasSuffix(" "), !before.hasSuffix("  ") else { return [] }
         guard let library = loadEmojiLibrary() else { return [] }
-        let usage = makeEmojiUsage()
+        let usage = currentEmojiUsage
         return EmojiSuggester.forFinishedWord(before, library: library).map { entry in
             let item = library.entries[entry]
             let tone = item.hasTones ? usage.tone(for: item.emoji) : 0
@@ -384,7 +386,7 @@ extension FullKeyboardView {
               !suggestions.contains(where: { $0.willAutoReplace && $0.replacement.caseInsensitiveCompare(token) != .orderedSame }),
               let library = loadEmojiLibrary(),
               let entry = EmojiSuggester.forWord(EmojiText.fold(token), library: library, limit: 1).first else { return nil }
-        let emoji = emojiText(entry, library: library, usage: makeEmojiUsage())
+        let emoji = emojiText(entry, library: library, usage: currentEmojiUsage)
         let chip = KeyboardSuggestion(displayText: emoji, replacement: emoji, kind: .emoji)
         var strip = suggestions
         if strip.count < 3 { return strip + [chip] }

@@ -13,6 +13,7 @@ mod activity;
 mod calls;
 #[cfg(hex_capture)]
 pub(crate) mod capture_capsule;
+mod compositor;
 mod controls;
 #[cfg(target_os = "macos")]
 pub(crate) mod deep_link;
@@ -23,6 +24,7 @@ mod found;
 mod found_choice;
 mod fun;
 mod general;
+pub(crate) mod glass;
 mod history;
 #[cfg_attr(target_os = "linux", path = "rune_ui/linux_host.rs")]
 #[cfg_attr(target_os = "windows", path = "rune_ui/windows_host.rs")]
@@ -31,13 +33,10 @@ mod host;
 #[cfg(target_os = "macos")]
 mod hotkey_keys;
 mod hud_lab;
-#[cfg(target_os = "macos")]
-mod hud_stories;
 mod icons;
 mod labs;
 mod list_detail;
 mod lists;
-mod live_notes;
 pub(crate) mod live_text;
 pub(crate) mod meeting_capsules;
 mod meetings;
@@ -54,13 +53,13 @@ mod notes_writer;
 mod onboarding;
 mod onboarding_kit;
 mod output;
+mod overlays;
 mod paste_access;
 #[cfg(all(hex_capture, target_os = "macos"))]
 pub(crate) mod paste_picker;
 mod picker;
 mod platform;
 mod platform_settings;
-pub(crate) mod playground;
 mod practice;
 mod scenes;
 #[cfg(hex_capture)]
@@ -73,10 +72,7 @@ mod shortcut_rule;
 mod sidebar;
 mod sidebar_update;
 mod sound_sets;
-mod spark;
 mod speech_model;
-#[cfg(target_os = "macos")]
-pub(crate) mod story_link;
 pub(crate) mod vocabulary;
 mod whats_new;
 
@@ -94,19 +90,26 @@ use crate::desktop::host::{
 };
 use crate::desktop::i18n::{tr, tr_fill};
 use crate::transcription::models::TranscriptionModelId;
+pub(crate) use compositor::WindowCompositor;
+use compositor::release_compositor_resources;
 use controls::{METRICS, Paint};
 use host::{Backend, Request, ShortcutTarget};
 use onboarding_kit::live::Page;
-use scenes::{SCENES, Scene, fixture, mac_fixture, portal_fixture};
+pub(crate) use overlays::{Menu, Modal};
+use scenes::{SCENES, mac_fixture, portal_fixture};
 use settings::Capture;
 pub(crate) use shortcut_rule::shortcut_rules;
-use sidebar::{BuildKind, Pane, pane_header, sidebar};
+use sidebar::{BuildKind, Pane, pane_header, pane_header_rule, sidebar};
 
 /// How long typing pauses before a text field's edit is saved.
 const DRAFT_DELAY: Duration = Duration::from_millis(250);
 /// How often timed state (draft saves, "Saved" badges, the OpenCode retry,
-/// the setup beat, permission polling) is checked while the window shows.
+/// the setup beat, permission polling) is checked while something in the window
+/// is active.
 const WINDOW_TICK: Duration = Duration::from_millis(250);
+/// Fallback tick when the Settings window is visible on screen at rest (no
+/// active capture, model preparation, pending drafts, or live-polling pane).
+const IDLE_WINDOW_TICK: Duration = Duration::from_secs(2);
 
 /// Runs the Linux window's app on the main thread until Hex quits: the
 /// window side of `linux_app`'s seam. It starts without a window; each
@@ -120,10 +123,9 @@ pub(crate) fn run_app(
     shutdown: &'static std::sync::atomic::AtomicBool,
 ) -> Result<(), String> {
     use crate::linux::service::{Activation, Control};
-    // Rune ends a quitting app with `_exit` unless it is told an app has work
-    // after the loop. Hex does: the teardown below stops a meeting recording
-    // and joins it.
-    rune::orderly_exit();
+    // `linux::app::run` registers `rune::fast_exit` so normal quits sync
+    // Wayland surfaces, run Hex's drain (meetings, listener, socket, local API,
+    // history), and end via `_exit(0)` without running Vulkan/C++ destructors.
     rune::set_app_id(crate::linux::portal::APP_ID);
     let mut app = self::app(Some(host.clone()))
         .args(window_args())
@@ -140,9 +142,11 @@ pub(crate) fn run_app(
     // The capture capsule, picker, and ink.
     let _capture_overlays =
         crate::rune_ui::capture_capsule::feed::CaptureOverlays::install(&mut app);
-    let meetings = crate::meeting::runtime::Meetings::install(&mut app, shutdown)
+    if let Ok(meetings) = crate::meeting::runtime::Meetings::install(&mut app, shutdown)
         .inspect_err(|error| tracing::error!(%error, "meetings could not start"))
-        .ok();
+    {
+        crate::desktop::process_exit::set_linux_meetings_drain(meetings);
+    }
     let handle = app.handle();
     host.set_window_visible({
         let handle = handle.clone();
@@ -188,24 +192,18 @@ pub(crate) fn run_app(
     // the error and let `run_window` report it and keep Hex running (#979).
     let result = app.try_run();
     if result.is_ok() {
-        // Quitting is marked before the stop, so a recording cannot start
-        // behind the join and one in flight keeps its longer bound.
+        // Quitting is marked before `linux::app::run` drains meetings and workers.
         crate::desktop::process_exit::begin_quitting();
-        // A recording stops, keeping its audio for the next launch.
         shutdown.store(true, std::sync::atomic::Ordering::Release);
-        if let Some(meetings) = meetings {
-            meetings.join();
-        }
     }
     result
 }
 
 /// The window as a Rune app whose lifetime the caller chooses, connected to
-/// its host through `connect`, with the playground that Labs › Playground
-/// opens.
+/// its host through `connect`.
 pub(crate) fn app(connect: host::Connect) -> rune::App<Ui> {
     onboarding_kit::set_live_window(true);
-    let app = build(move || Ui::load_with(connect), PlaygroundMode::Gated);
+    let app = build(move || Ui::load_with(connect));
     #[cfg(target_os = "macos")]
     let app = app.on_open_url(on_open_url);
     app
@@ -225,40 +223,24 @@ fn managed_note() -> &'static str {
     tr("Managed by your organization")
 }
 
-/// A `hex://` link the system opened with Hex: a story link opens the window
-/// on that playground story; anything else is ignored.
+/// A `hex://` link the system opened with Hex; anything else is ignored.
 #[cfg(target_os = "macos")]
 fn on_open_url(ui: &mut Ui, link: &str, tx: &mut Tx) {
-    if let Some(target) = deep_link::parse(link, story_link::scheme()) {
-        match target {
-            Ok(target) => deep_link::open(ui, target, tx),
-            Err(why) => tracing::warn!(%why, "ignored a link opened with Hex"),
-        }
-        crate::macos_rune::bring_window_forward();
+    let Some(target) = deep_link::parse(link, deep_link::scheme()) else {
+        tracing::warn!("ignored a link opened with Hex");
         return;
-    }
-    let link = match story_link::parse(link, story_link::scheme()) {
-        Ok(link) => link,
-        Err(why) => {
-            tracing::warn!(%why, "ignored a link opened with Hex");
-            return;
-        }
     };
-    if let Err(why) = story_link::open(&link, tx) {
-        tracing::warn!(story = %link.story, %why, "a story link opened only the window");
+    match target {
+        Ok(target) => deep_link::open(ui, target, tx),
+        Err(why) => tracing::warn!(%why, "ignored a link opened with Hex"),
     }
     crate::macos_rune::bring_window_forward();
 }
 
-/// `hex app -- --snap …`: a headless render of a fixture scene. With the
-/// Labs on, `--playground [story]` renders the playground.
+/// `hex app -- --snap …`: a headless render of a fixture scene.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(crate) fn render_app(rune_args: Vec<String>) -> rune::App<Ui> {
-    let playground = rune_args.iter().any(|arg| arg == "--playground");
-    let headless = rune_args
-        .iter()
-        .any(|arg| arg == "--snap" || arg == "--video" || arg == "--list-scenes");
-    onboarding_kit::set_live_window(playground && !headless);
+    onboarding_kit::set_live_window(false);
     // A render is in English unless `HEX_RENDER_LANGUAGE` names an
     // interface language (`ru`, `pl`, …) to check its copy in.
     if let Ok(code) = std::env::var("HEX_RENDER_LANGUAGE") {
@@ -266,102 +248,22 @@ pub(crate) fn render_app(rune_args: Vec<String>) -> rune::App<Ui> {
     }
     // Fixtures only: a render never reads, migrates, or saves the user's
     // settings, History, or anything else in the data folder.
-    let app = build(
-        Ui::fixture_base,
-        if playground && playground::enabled() {
-            PlaygroundMode::Attached
-        } else {
-            PlaygroundMode::None
-        },
-    )
-    .args(rune_args);
-    if playground && !headless {
-        app.handle().update_if(|_, _| {
-            crate::feedback::set_enabled(true);
-            crate::feedback::set_volume(0.65);
-            let _ = crate::feedback::preload();
-            false
-        });
-    }
-    app
+    build(Ui::fixture_base).args(rune_args)
 }
 
-/// The window's compositor: the UI, through the first run's GPU stage or
-/// the practice game's strike and burn while they show.
-#[derive(Default)]
-pub(crate) struct WindowCompositor {
-    onboarding: Option<onboarding_kit::gpu_stage::OnboardingGpu>,
-    game: Option<onboarding_kit::game::fx::GameFx>,
-    /// The device whose backend `process.log` names.
-    logged: Option<rune::compose::DeviceKey>,
-}
-
-impl rune::compose::Compositor<Ui> for WindowCompositor {
-    fn features(&self) -> wgpu::Features {
-        // One device shared with the HUD overlay.
-        crate::rune_hud::Painter::FEATURES
-    }
-
-    fn render(&mut self, f: &mut rune::compose::Frame<'_, Ui>) {
-        if self.logged != Some(f.device_key()) {
-            self.logged = Some(f.device_key());
-            tracing::info!(gpu = %rune::describe_gpu(f.device), "window draws");
-        }
-        if f.rt
-            .marks
-            .iter()
-            .any(|&m| onboarding_kit::game::fx::is_game_mark(m))
-        {
-            // The game's HUD is onboarding's: its draw hook paints both.
-            let hud = onboarding_kit::gpu_stage::OnboardingGpu::for_frame(&mut self.onboarding, f);
-            self.game
-                .get_or_insert_with(|| onboarding_kit::game::fx::GameFx::new(f.device))
-                .render(f, hud);
-        } else if self.onboarding.is_some()
-            || f.rt
-                .marks
-                .iter()
-                .any(|&m| onboarding_kit::gpu_stage::is_onboard_mark(m))
-        {
-            onboarding_kit::gpu_stage::warm_later_pipelines(f.device, f.format);
-            onboarding_kit::gpu_stage::OnboardingGpu::for_frame(&mut self.onboarding, f).render(f);
-        } else {
-            f.draw_ui();
-        }
-        onboarding_kit::live::frame_drawn();
-    }
-}
-
-/// Whether and how the window has the playground.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PlaygroundMode {
-    None,
-    /// With Rune's own ⇧⌘D (headless `--playground` renders).
-    #[cfg_attr(target_os = "linux", allow(dead_code))]
-    Attached,
-    /// Opened only while Labs › Playground is on (the window).
-    Gated,
-}
-
-fn build(init: impl FnOnce() -> Ui + 'static, playground: PlaygroundMode) -> rune::App<Ui> {
-    let spec = if playground == PlaygroundMode::None {
-        spec()
-    } else {
-        playground::spec(spec())
-    };
-    let app = rune::App::new(spec)
+fn build(init: impl FnOnce() -> Ui + 'static) -> rune::App<Ui> {
+    // No paragraph ends on a lone short word. Set before any text is laid
+    // out: layouts are cached.
+    rune::text::set_pretty_wrap(true);
+    let app = rune::App::new(spec())
         .init(init)
         .on_close(on_close)
-        .compositor(WindowCompositor::default());
+        .on_visibility(on_visibility)
+        .compositor(WindowCompositor::shared());
     // Linux records shortcuts from the window's keys, so a modifier pressed
     // alone reaches the recorder, which says Linux needs a key with it.
     #[cfg(target_os = "linux")]
     let app = app.modifier_keys();
-    let app = match playground {
-        PlaygroundMode::None => app,
-        PlaygroundMode::Attached => playground::attach(app),
-        PlaygroundMode::Gated => playground::attach_gated(app),
-    };
     let window = app.handle();
     // Nothing shown reads the handle, so this asks for no frame. The first
     // frame's poll ran without it, so the window's tick starts from here.
@@ -378,7 +280,17 @@ fn build(init: impl FnOnce() -> Ui + 'static, playground: PlaygroundMode) -> run
 
 /// Closing the window saves pending text edits and stops a shortcut
 /// recording, as leaving a pane does. Hex keeps running.
+fn on_visibility(ui: &mut Ui, visible: bool, tx: &mut Tx) {
+    ui.on_screen = visible;
+    if visible {
+        ui.tick_at = 0.0;
+        tx.wake_after(Duration::ZERO);
+    }
+}
+
 fn on_close(ui: &mut Ui, tx: &mut Tx) {
+    ui.on_screen = false;
+    release_compositor_resources();
     find_popover::close(ui);
     ui.flush_drafts();
     settings::cancel_capture(ui);
@@ -509,14 +421,7 @@ pub(crate) fn update_check_asked(ui: &mut Ui) {
 /// scene, or `live` for the running Hex's `hex status`.
 #[cfg(target_os = "linux")]
 pub(crate) fn render() {
-    let with_playground =
-        std::env::args().any(|arg| arg == "--playground") && playground::enabled();
-    if !with_playground {
-        rune::run_with(spec(), WindowCompositor::default());
-        return;
-    }
-    let app = rune::App::new(playground::spec(spec())).compositor(WindowCompositor::default());
-    playground::attach(app).run();
+    rune::run_with(spec(), WindowCompositor::default());
 }
 
 /// The window's logical size, which every pane and the picker fit.
@@ -526,13 +431,9 @@ const WINDOW_SIZE: (f32, f32) = (980.0, 760.0);
 const MIN_WINDOW_SIZE: (f32, f32) = (860.0, 560.0);
 
 /// One fixed size the user cannot change, which macOS tiling window managers
-/// (AeroSpace, yabai) float: the first-run tour opens centred this way. With
-/// the playground, it resizes, so the stage beside its columns has room.
+/// (AeroSpace, yabai) float: the first-run tour opens centred this way.
 #[cfg(target_os = "macos")]
 pub(crate) fn fixed_window() -> rune::WindowOptions {
-    if playground::enabled() {
-        return rune::WindowOptions::default();
-    }
     rune::WindowOptions {
         min_size: Some(WINDOW_SIZE),
         max_size: Some(WINDOW_SIZE),
@@ -587,53 +488,6 @@ struct ServiceView {
     editing: bool,
 }
 
-/// The one modal sheet currently open over the window.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Modal {
-    Picker,
-    Explainer,
-    SoundSets,
-    Vocabulary,
-    Calls,
-    HistoryStats,
-    #[cfg(hex_capture)]
-    RoutingRules,
-}
-
-/// The one anchored menu or popover that is open.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Menu {
-    Microphone,
-    /// An input source's model in keyboard model switching.
-    InputSourceModel(usize),
-    /// An input source's language in keyboard model switching.
-    InputSourceLanguage(usize),
-    /// How long History keeps dictations.
-    HistoryRetention,
-    /// The installed models History's Transcribe again offers.
-    HistoryAgain,
-    /// The language of Transcribe again's chosen model, for that run.
-    HistoryAgainLanguage,
-    /// The OpenCode thinking variant.
-    Variant,
-    /// The selected meeting's overflow menu.
-    MeetingActions,
-    /// The calendars meeting reminders read.
-    Calendars,
-    /// The transformations a mode can add (the Modes pane).
-    Transformations,
-    /// How long annotations are kept (the Annotate pane).
-    #[cfg(hex_capture)]
-    CaptureRetention,
-    /// A settings row's quiet select, by the row's key.
-    Pick(&'static str),
-    /// A detected call provider's policy, by its row.
-    Call(usize),
-    /// A saved Annotate auto-send rule's destination menu, by its row.
-    #[cfg(hex_capture)]
-    RoutingRule(usize),
-}
-
 pub(crate) struct Ui {
     settings: AppSettings,
     /// A test's preferred system language, instead of the host locale.
@@ -642,6 +496,9 @@ pub(crate) struct Ui {
     service: Service,
     /// This window's app, to know whether it shows (`app` sets it).
     window: Option<rune::AppHandle<Ui>>,
+    /// Whether the window is actually visible on screen (not hidden, minimized,
+    /// or fully occluded by another window), updated via `App::on_visibility`.
+    on_screen: bool,
     /// The poll clock when the next timed check is due.
     tick_at: f64,
     view: Option<ServiceView>,
@@ -804,6 +661,10 @@ impl Ui {
     fn with(settings: AppSettings, service: Service) -> Self {
         let modes = modes::ModesPane::new(&settings);
         let vocabulary = vocabulary::VocabularyEditor::new(&settings.vocabulary);
+        let mut meetings = meetings::MeetingsPane::default();
+        meetings
+            .radar_terms
+            .sync(&settings.labs.meeting_radar_terms);
         Self {
             settings,
             #[cfg(test)]
@@ -859,7 +720,7 @@ impl Ui {
             first_run: None,
             platform: platform::PlatformState::new(platform::Capabilities::current()),
             host: platform::PlatformHost::Local(Default::default()),
-            meetings: meetings::MeetingsPane::default(),
+            meetings,
             activity: activity::ActivityPane::default(),
             hud_copied: false,
             hud_saved: false,
@@ -867,12 +728,40 @@ impl Ui {
             quit_requested: false,
             update_asked: false,
             window: None,
+            on_screen: true,
             tick_at: 0.0,
         }
     }
 
     fn live(&self) -> bool {
         matches!(self.service, Service::Live(_))
+    }
+
+    /// True while the window is shown and not minimized or fully occluded.
+    /// Fixtures (no native window) count as on screen.
+    pub(super) fn is_on_screen(&self) -> bool {
+        self.on_screen && self.window.as_ref().is_none_or(rune::AppHandle::is_visible)
+    }
+
+    /// True while a visible window has active background work, drafts, or a
+    /// live-updating pane that benefits from the 250 ms tick. At rest on static
+    /// panes like General, the window falls back to `IDLE_WINDOW_TICK`.
+    fn needs_fast_tick(&self) -> bool {
+        let live_pane = matches!(
+            self.pane,
+            Pane::History | Pane::Meetings | Pane::Activity | Pane::Modes | Pane::Output
+        );
+        #[cfg(hex_capture)]
+        let live_pane = live_pane || self.pane == Pane::Annotate;
+        self.preparing.is_some()
+            || self.microphones_listing.is_some()
+            || self.platform.login_item.is_none()
+            || !matches!(self.capture, Capture::Idle)
+            || self.draft_since.is_some()
+            || self.tour.is_some()
+            || self.modal.is_some()
+            || self.history.playback.is_some()
+            || live_pane
     }
 
     /// A scene or test: nothing here runs on real time.
@@ -928,8 +817,13 @@ impl Ui {
             self.vocabulary.reload(&candidate.vocabulary);
         }
         self.lab_store.rebase_labs(&submitted.labs, &candidate.labs);
+        self.meetings.radar_terms.rebase(
+            &submitted.labs.meeting_radar_terms,
+            &candidate.labs.meeting_radar_terms,
+        );
         self.settings = candidate;
         self.modes.committed(&self.settings);
+        self.vocabulary.committed();
         self.draft_since = None;
         self.settings_changed();
         true
@@ -945,10 +839,21 @@ impl Ui {
 
     /// The settings with every text field's current text applied.
     fn drafted(&self) -> AppSettings {
+        self.drafted_inner(true)
+    }
+
+    fn drafted_inner(&self, check_all: bool) -> AppSettings {
         let mut candidate = self.settings.clone();
         self.modes.project(&mut candidate);
-        candidate.vocabulary = self.vocabulary.project();
+        if (check_all || self.vocabulary.drafts_dirty)
+            && !self.vocabulary.matches_saved(&self.settings.vocabulary)
+        {
+            candidate.vocabulary = self.vocabulary.project();
+        }
         self.lab_store.project(&mut candidate);
+        if let Some(terms) = self.meetings.radar_terms.project() {
+            candidate.labs.meeting_radar_terms = terms;
+        }
         candidate
     }
 
@@ -959,14 +864,15 @@ impl Ui {
         self.modes.project(&mut modes);
         Drafts {
             modes: modes.dictation_processing != settings.dictation_processing,
-            vocabulary: self.vocabulary.project() != settings.vocabulary,
+            vocabulary: self.vocabulary.drafts_dirty
+                && !self.vocabulary.matches_saved(&settings.vocabulary),
             labs: self.lab_store.drafts(settings),
         }
     }
 
     /// Saves text-field edits once typing pauses for [`DRAFT_DELAY`].
     fn save_drafts(&mut self, now: Instant) -> bool {
-        let candidate = self.drafted();
+        let candidate = self.drafted_inner(false);
         if candidate == self.settings {
             self.draft_since = None;
             return false;
@@ -981,7 +887,7 @@ impl Ui {
     /// Saves pending text-field edits now (leaving a pane or a mode). False
     /// when a save failed, with `error` saying why.
     fn flush_drafts(&mut self) -> bool {
-        let candidate = self.drafted();
+        let candidate = self.drafted_inner(true);
         candidate == self.settings || self.commit(candidate)
     }
 
@@ -1151,6 +1057,16 @@ impl Ui {
             // elsewhere resyncs it, dropping a stale draft.
             self.lab_store
                 .follow_saved(&self.settings.labs, &service.labs, drafts.labs);
+            if !self
+                .meetings
+                .radar_terms
+                .dirty(&self.settings.labs.meeting_radar_terms)
+                && service.labs.meeting_radar_terms != self.settings.labs.meeting_radar_terms
+            {
+                self.meetings
+                    .radar_terms
+                    .sync(&service.labs.meeting_radar_terms);
+            }
             self.settings = service.clone();
             self.settings_changed();
         }
@@ -1227,6 +1143,8 @@ impl Ui {
         models::close(self);
         self.close_dialogs();
         self.output.prompt_copied = false;
+        // General › History's Clear all stops asking once the pane moves on.
+        self.history.clear_armed = false;
         if self.pane == Pane::HudLab {
             self.ask(platform::PlatformRequest::EndHudDemo);
         }
@@ -1262,11 +1180,6 @@ fn on_key(ui: &mut Ui, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
     if find_popover::open_key(ui, event, tx) {
         return true;
     }
-    // Labs › Playground: ⇧⌘D (Ctrl+Shift+D off macOS) opens the playground.
-    if event.key == rune::Key::Command('d') && event.mods.shift && playground::enabled() {
-        tx.toggle_playground();
-        return true;
-    }
     // Ctrl+Q quits Hex on Linux, as Quit Hex in the sidebar does (#808).
     // macOS's menu bar owns ⌘Q; Windows quits from its tray.
     #[cfg(target_os = "linux")]
@@ -1300,11 +1213,14 @@ fn on_key(ui: &mut Ui, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if let Some(modal) = ui.modal {
-        // A row's open menu inside Calls or Auto-send rules closes before the sheet itself.
-        let inner_menu = modal == Modal::Calls && matches!(ui.open, Some(Menu::Call(_)));
+        // A row's open menu or searchable picker inside Calls or Auto-send
+        // rules closes before the sheet itself.
         #[cfg(hex_capture)]
-        let inner_menu = inner_menu
-            || (modal == Modal::RoutingRules && scrawl::routing_rules::is_routing_menu(ui.open));
+        if modal == Modal::RoutingRules && scrawl::routing_rules::close_picker(ui) {
+            return true;
+        }
+        let inner_menu = (modal == Modal::Calls && matches!(ui.open, Some(Menu::Call(_))))
+            || (modal == Modal::Picker && ui.open == Some(Menu::Pick("picker-language")));
         if inner_menu {
             ui.open = None;
         } else {
@@ -1372,9 +1288,18 @@ fn setup(ui: &mut Ui, waker: Waker) {
 /// capture, model preparation, the OpenCode catalog, history, and setup, and
 /// saves paused text edits. True when anything shown changed.
 fn poll(ui: &mut Ui, clock: f64, tx: &mut Tx) -> bool {
-    if clock >= ui.tick_at && ui.window.as_ref().is_some_and(rune::AppHandle::is_visible) {
-        ui.tick_at = clock + WINDOW_TICK.as_secs_f64();
-        tx.wake_after(WINDOW_TICK);
+    let on_screen = ui.is_on_screen();
+    if clock >= ui.tick_at
+        && on_screen
+        && ui.window.as_ref().is_some_and(rune::AppHandle::is_visible)
+    {
+        let tick = if ui.needs_fast_tick() {
+            WINDOW_TICK
+        } else {
+            IDLE_WINDOW_TICK
+        };
+        ui.tick_at = clock + tick.as_secs_f64();
+        tx.wake_after(tick);
     }
     let now = Instant::now();
     let mut changed = ui.save_drafts(now);
@@ -1384,7 +1309,7 @@ fn poll(ui: &mut Ui, clock: f64, tx: &mut Tx) -> bool {
     changed |= ui.models.poll(
         ui.live()
             && (ui.pane == Pane::Modes || platform_settings::summary_model_shown(ui))
-            && ui.window.as_ref().is_some_and(rune::AppHandle::is_visible),
+            && on_screen,
     );
     changed |= history::poll(ui);
     #[cfg(hex_capture)]
@@ -1425,11 +1350,16 @@ fn poll(ui: &mut Ui, clock: f64, tx: &mut Tx) -> bool {
     // General names the input in use; list again when the OS reports an
     // input change. Windows' endpoint watcher reports default changes; the
     // periodic refresh stays as a fallback.
+    #[cfg(target_os = "windows")]
+    let windows_fallback =
+        !crate::audio::watching_endpoints() && clock >= ui.microphones_listed_at + 3.0;
+    #[cfg(not(target_os = "windows"))]
+    let windows_fallback = false;
     if ui.pane == Pane::General
         && ui.live()
-        && ui.window.as_ref().is_some_and(rune::AppHandle::is_visible)
+        && on_screen
         && (ui.microphones_route != Some(crate::audio::input_route_generation())
-            || (cfg!(target_os = "windows") && clock >= ui.microphones_listed_at + 3.0))
+            || windows_fallback)
     {
         settings::refresh_microphones(ui);
         ui.microphones_listed_at = clock;
@@ -1493,13 +1423,12 @@ fn poll(ui: &mut Ui, clock: f64, tx: &mut Tx) -> bool {
     changed |= onboarding::poll(ui);
     changed |= onboarding_kit::live::poll(ui, tx);
     changed |= general::poll_level(ui, clock, tx);
-    let visible = ui.window.as_ref().is_none_or(rune::AppHandle::is_visible);
-    changed |= explainer::poll(ui, clock, visible, tx);
+    changed |= explainer::poll(ui, clock, on_screen, tx);
     changed |= sound_sets::poll(ui, clock, tx);
-    changed |= calls::poll(ui, clock, visible);
+    changed |= calls::poll(ui, clock, on_screen);
     #[cfg(hex_capture)]
     {
-        changed |= scrawl::routing_rules::poll(ui, clock, visible);
+        changed |= scrawl::routing_rules::poll(ui, clock, on_screen);
     }
     changed | settings::advance_capture(ui, clock, tx)
 }
@@ -1537,7 +1466,10 @@ fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
     // Menus and popovers mount above the page (rune-kit overlays).
     let mut layer = Vec::new();
     let (actions, body) = match ui.pane {
-        _ if ui.labs_open => (vec![labs::tabs(ui, p)], labs::page(ui, p, cx, &mut layer)),
+        _ if ui.labs_open => (
+            vec![labs::search_field(ui, p)],
+            labs::page(ui, p, cx, &mut layer),
+        ),
         Pane::General => (Vec::new(), general::pane(ui, p, &mut layer)),
         Pane::Output => (
             Vec::new(),
@@ -1547,13 +1479,25 @@ fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         Pane::History => history::pane(ui, p, &mut layer),
         Pane::Meetings => meetings::pane(ui, p, &mut layer),
         #[cfg(hex_capture)]
-        Pane::Annotate => (Vec::new(), scrawl::pane(ui, p, &mut layer)),
+        Pane::Annotate => (
+            scrawl::header_actions(ui, p),
+            scrawl::pane(ui, p, &mut layer),
+        ),
         Pane::VoiceFilter => (Vec::new(), fun::pane(ui, p)),
         Pane::HudLab => hud_lab::pane(ui, p),
         Pane::Activity => activity::pane(ui, p),
         Pane::WhatsNew => (Vec::new(), whats_new::feed(ui, p)),
     };
-    let panel = col()
+    // A feature that is off names itself on its setup screen: no pane
+    // header sits above it.
+    let setup = !ui.labs_open
+        && match ui.pane {
+            Pane::Meetings => meetings::setup_shown(ui),
+            #[cfg(hex_capture)]
+            Pane::Annotate => scrawl::setup_shown(ui),
+            _ => false,
+        };
+    let mut panel = col()
         .key("panel")
         .role("main")
         .grow(1.0)
@@ -1566,27 +1510,38 @@ fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         .border(p.hair, p.k.c.border_weak)
         // Children sit inside the border, so their fills never paint over it.
         .padding(p.hair)
-        .clip_soft(0.0)
-        .child(pane_header(
-            p,
-            if ui.labs_open {
-                tr("Labs")
-            } else {
-                ui.pane.title()
-            },
-            if ui.labs_open {
-                Some(labs::search_field(ui, p))
-            } else {
-                match ui.pane {
-                    Pane::Meetings => meetings::view_switch(ui, p),
-                    #[cfg(hex_capture)]
-                    Pane::Annotate => scrawl::view_switch(ui, p),
-                    _ => None,
-                }
-            },
-            actions,
-        ))
-        .child(body);
+        .clip_soft(0.0);
+    if !setup {
+        panel = panel
+            .child(pane_header(
+                p,
+                if ui.labs_open {
+                    tr("Labs")
+                } else {
+                    ui.pane.title()
+                },
+                // A pane's views switch beside its title, in every pane.
+                if ui.labs_open {
+                    Some(labs::tabs(ui, p))
+                } else {
+                    match ui.pane {
+                        Pane::Meetings => meetings::view_switch(ui, p),
+                        #[cfg(hex_capture)]
+                        Pane::Annotate => scrawl::view_switch(ui, p),
+                        _ => None,
+                    }
+                },
+                actions,
+            ))
+            .child(pane_header_rule(p));
+    }
+    // With no header, the setup screen's empty top still moves the window.
+    let body = if setup {
+        sidebar::title_bar(body)
+    } else {
+        body
+    };
+    let panel = panel.child(body);
     // The OS window is the accessibility tree's root; this box adds nothing
     // to it.
     let window = row()
@@ -1646,8 +1601,13 @@ fn window_focused(ui: &mut Ui, focused: bool, tx: &mut Tx) {
     }
 }
 
-/// How far a scroll body's top and bottom edges fade out.
-const SCROLL_FADE: (f32, f32) = (4.0, 24.0);
+/// How far a pane's scroll body fades at its top and bottom. The top inset
+/// is the room under the pane header's rule, so every pane's first card,
+/// field or row starts as far under it as the list-and-detail panes' do.
+const SCROLL_FADE: (f32, f32) = (list_detail::BODY_TOP, 24.0);
+/// A sheet's or a band's scroll body, which starts under its own header or
+/// controls rather than the pane header's rule.
+const SHEET_FADE: (f32, f32) = (4.0, 24.0);
 
 /// A vertically scrolling body whose edges fade out. At rest its content
 /// sits clear of the fades, so the first and last borders, rings, and fills

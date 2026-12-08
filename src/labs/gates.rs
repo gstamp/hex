@@ -29,16 +29,19 @@ pub fn live_typing() -> bool {
     feature_on(Feature::LiveTyping)
 }
 
-/// Live chapters while a meeting records.
-pub fn live_chapters() -> bool {
-    feature_on(Feature::LiveChapters)
-}
-
 /// Stop an offered, calendar, or by-hand call recording once its call app
 /// leaves the microphone (read as each recording's start and every
 /// controller pass while it runs).
 pub fn stop_any_call_recording() -> bool {
     feature_on(Feature::StopAnyCallRecording)
+}
+
+/// The local API's `GET /meetings/active/levels` answers with a recording
+/// meeting's per-source levels, and `/control` status adds the final
+/// transcript's progress (read per request and as the final transcript
+/// starts).
+pub fn meeting_api_status() -> bool {
+    feature_on(Feature::MeetingApiStatus)
 }
 
 /// A meeting recording can mute Hex's microphone without stopping: its
@@ -51,34 +54,62 @@ pub fn meeting_microphone_mute() -> bool {
     feature_on(Feature::MeetingMicrophoneMute)
 }
 
+/// Labs › Meeting shortcut: start or stop recording a meeting with
+/// `meetings.hotkey` (every OS; read where the shortcut is activated and at
+/// the meeting controller).
+pub fn meeting_shortcut() -> bool {
+    feature_on(Feature::MeetingShortcut)
+}
+
+/// Labs › Meeting events for other apps: `hex status` and `/control` name
+/// the meeting being recorded or transcribed, and `GET /meetings/events?events=lifecycle`
+/// also streams its start, stop, transcribing, discard, and failure (every
+/// OS; read as each status answers, each subscriber connects, and each
+/// recorder event passes).
+pub fn meeting_lifecycle_events() -> bool {
+    feature_on(Feature::MeetingLifecycleEvents)
+}
+
+/// Labs › Meeting radar: mute call playback to your ears while Hex keeps
+/// recording and transcribing, and show a quiet alert card on the recording
+/// pill when remote speakers mention watched names or topics (macOS developer
+/// builds; read at capture, the recording pill, and the watcher).
+pub fn meeting_radar() -> bool {
+    feature_on(Feature::MeetingRadar)
+}
+
+/// Normalized watch terms for Labs › Meeting radar.
+pub fn meeting_radar_terms() -> Vec<String> {
+    ensure_loaded();
+    MEETING_RADAR_TERMS
+        .read()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+}
+
+/// Labs › Google Meet speaker names: while a meeting records a
+/// call in a browser, read the installed Google Meet app's window for who is
+/// speaking (Windows; read where the speaker reader starts and at each of
+/// its looks).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn meet_app_speaker_names() -> bool {
+    feature_on(Feature::MeetAppSpeakerNames)
+}
+
+/// Labs › Hide meeting timer in menu bar: while a meeting records on macOS,
+/// omit the elapsed-time text beside Hex's recording icon in the menu bar
+/// (read on each status-item refresh, so toggling takes effect at once).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn hide_meeting_menu_bar_timer() -> bool {
+    feature_on(Feature::HideMeetingMenuBarTimer)
+}
+
 /// Labs › Indicator on any display: a released meeting capsule lands in
 /// the corner of the display under the pointer, and the capsules show on the
 /// display they were dragged to instead of only the primary display (macOS
 /// and Windows; read as each capsule draws and as each drag ends).
 pub fn meeting_indicator_display() -> bool {
     feature_on(Feature::MeetingIndicatorDisplay)
-}
-
-/// The playground in the window.
-pub fn playground() -> bool {
-    feature_on(Feature::Playground)
-}
-
-/// Names and terms visible in the focused window join one dictation's
-/// vocabulary, read once as the capture becomes real (macOS; read by the
-/// listener at its hold threshold, its control start, or the released
-/// microphone opening).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub fn screen_vocabulary() -> bool {
-    feature_on(Feature::ScreenVocabulary)
-}
-
-/// Names a person fixes in text Hex just pasted join Vocabulary, read from
-/// that field alone for a few minutes after the paste (macOS; read as each
-/// paste commits).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub fn learn_from_corrections() -> bool {
-    feature_on(Feature::LearnFromCorrections)
 }
 
 /// Mouse buttons may be recorded as shortcuts (macOS).
@@ -117,6 +148,38 @@ pub fn copy_capture_zip() -> bool {
 #[cfg_attr(not(hex_capture), allow(dead_code))]
 pub fn artifact_upload() -> bool {
     feature_on(Feature::ArtifactUpload)
+}
+
+/// Labs › Shortcut pastes a capture: pressing the Annotate shortcut while a
+/// finished capsule shows Paste (and no list is open) pastes, as clicking
+/// Paste does (macOS; read on every poll of the capsule).
+#[cfg_attr(not(hex_capture), allow(dead_code))]
+pub fn annotate_shortcut_pastes() -> bool {
+    feature_on(Feature::AnnotateShortcutPastes)
+}
+
+/// Labs › Suggest the last session: a hand pick is remembered per site,
+/// terminal folder or app and leads the next capture's suggestions (read
+/// where a capture's route is judged and where a pick is sent).
+#[cfg_attr(not(hex_capture), allow(dead_code))]
+pub fn annotate_last_session() -> bool {
+    feature_on(Feature::AnnotateLastSession)
+}
+
+/// Labs › Repeat the last send: a capture made minutes after a
+/// hand pick for the same site, terminal folder or app is sent there after
+/// the Undo countdown (read where a capture's route is judged and answered).
+#[cfg_attr(not(hex_capture), allow(dead_code))]
+pub fn annotate_repeat_send() -> bool {
+    feature_on(Feature::AnnotateRepeatSend)
+}
+
+/// Labs › Arrow keys pick a session: a finished capture opens its top
+/// sessions and takes the arrow keys, Return and Escape for them (macOS;
+/// read on every poll of the capsule).
+#[cfg_attr(not(hex_capture), allow(dead_code))]
+pub fn annotate_arrow_suggestions() -> bool {
+    feature_on(Feature::AnnotateArrowSuggestions)
 }
 
 /// A kept dictation recording may be copied from History and the menu bar or
@@ -196,6 +259,21 @@ pub fn clean_up() -> bool {
 /// processing stage).
 pub fn neutral_voice() -> bool {
     feature_on(Feature::NeutralVoice)
+}
+
+/// Labs › Rewrite as a prompt: a dictation in a mode that opts in is
+/// restructured into a short prompt for a coding agent on this Mac, instead
+/// of the OpenCode rewrite and the cleanup (read as each dictation's
+/// processing starts, and for the HUD's processing stage).
+pub fn prompt_rewrite() -> bool {
+    feature_on(Feature::PromptRewrite)
+}
+
+/// Labs › Paste short dictations fast: a dictation under its
+/// mode's word cutoff pastes without the OpenCode rewrite (read as each
+/// dictation's processing starts).
+pub fn skip_short_rewrites() -> bool {
+    feature_on(Feature::SkipShortRewrites)
 }
 
 /// A pasted dictation gets one leading space when the character before the
@@ -338,12 +416,69 @@ pub fn indicator_follows_mouse() -> bool {
     feature_on(Feature::IndicatorFollowsMouse)
 }
 
+/// Labs › Liquid Glass HUD: the smoked glass shell on the dictation HUD and
+/// every floating surface (`rune_ui::glass`), a crisp recording start, and
+/// hover Lock -> Submit on the dictation HUD (macOS; read at the listener,
+/// pointer sync, compositor, and each surface's view).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn liquid_glass_hud() -> bool {
+    feature_on(Feature::LiquidGlassHud)
+}
+
+/// Labs › Classic indicator: the dictation HUD draws Hex's classic slim red
+/// recording bar and processing orb instead of Dot scope (every OS; read at
+/// HUD placement, hover-lock gating, event handling, and frame rendering).
+pub fn classic_indicator() -> bool {
+    feature_on(Feature::ClassicIndicator)
+}
+
+/// Labs › Rise and fall sounds: dictation plays a saved Rise and fall sound
+/// set instead of Classic keys (every OS; read as each sound plays).
+pub fn rise_and_fall_sounds() -> bool {
+    feature_on(Feature::RiseAndFallSounds)
+}
+
+/// Labs › Voice remote: short standalone spoken commands scroll the
+/// OpenCode or frontmost window and switch OpenCode sessions silently, with
+/// a brief HUD echo and no paste (macOS developer builds; read only when a
+/// shortcut capture starts or finishes, so nothing runs while the lab is off).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn voice_remote() -> bool {
+    feature_on(Feature::VoiceRemote)
+}
+
 /// Dictation's microphone opens through Apple's voice processing, so Control
 /// Center's Mic Mode can offer Voice Isolation (macOS; read as each dictation
 /// stream opens, and when an idle one may be replaced).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn voice_isolation() -> bool {
     feature_on(Feature::VoiceIsolation)
+}
+
+/// Keep a Bluetooth dictation microphone warm across dictations on macOS
+/// instead of closing it on media playback or after the 20 s burst window
+/// (macOS; read at startup and on every owner reconcile pass).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn keep_bluetooth_mic_warm() -> bool {
+    feature_on(Feature::KeepBluetoothMicWarm)
+}
+
+/// Capture dictation audio directly from connected AirPods over Bluetooth
+/// L2CAP/DoAP on Linux without switching stereo A2DP output into hands-free
+/// call audio (Linux; read where `AirPodsService` starts and on each audio
+/// open and device list).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn airpods_direct_capture() -> bool {
+    feature_on(Feature::AirPodsDirectCapture)
+}
+
+/// Keep supported AirPods in 48 kHz stereo with faster microphone startup
+/// while Hex uses them to dictate on macOS 26 or later, instead of switching
+/// to call-quality mono (macOS; read where the AirPods audio session opens
+/// and on each owner reconcile pass).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn airpods_stereo() -> bool {
+    feature_on(Feature::AirpodsStereo)
 }
 
 /// A paste on a Wayland desktop without data-control (GNOME) snapshots and
@@ -392,25 +527,28 @@ pub fn screenshots() -> bool {
     feature_on(Feature::Screenshots)
 }
 
+/// Labs › Auto-close screenshot cards: a screenshot card left alone closes
+/// by itself (macOS; read on every poll of the cards, so turning it off
+/// keeps every card from then on).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn screenshot_auto_close() -> bool {
+    feature_on(Feature::ScreenshotAutoClose)
+}
+
+/// Labs › Unified capture: one capture bar for screenshots and recordings,
+/// a finer crosshair, Shift to annotate, and a Trash target for cards (macOS).
+/// Needs Labs › Screenshots, which owns the picker, shortcuts, and cards.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn unified_capture() -> bool {
+    feature_on(Feature::UnifiedCapture) && screenshots()
+}
+
 /// Annotate's rolling 15 s display replay buffer (`SCClipBufferingOutput`,
 /// macOS 27+; read where the replay worker starts and on each `hex capture
 /// replay`).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn annotate_replay() -> bool {
     feature_on(Feature::AnnotateReplay)
-}
-
-/// Audio files may be imported as meetings (macOS; read where the Meetings
-/// pane offers Import audio and where an import starts).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub fn meeting_import() -> bool {
-    feature_on(Feature::MeetingImport)
-}
-
-/// A saved meeting's transcript lines may be deleted (read where the pane
-/// offers selection and where the controller starts an edit).
-pub fn transcript_edits() -> bool {
-    feature_on(Feature::TranscriptEdits)
 }
 
 /// "While dictating" applies only while the default output is speakers
@@ -428,6 +566,14 @@ pub fn speakers_only() -> bool {
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn pause_menu() -> bool {
     feature_on(Feature::PauseMenu)
+}
+
+/// The menu bar offers Start Dictation, or Stop Dictation while one records
+/// (macOS; read each time the status item refreshes, as the menu opens, by
+/// the runtime as it publishes, and by the row's action).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn dictation_menu() -> bool {
+    feature_on(Feature::DictationMenu)
 }
 
 /// The menu bar lists the next calendar meetings, and choosing one with a

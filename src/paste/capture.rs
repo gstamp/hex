@@ -42,19 +42,18 @@ impl Payload {
         let sheet = if bundle.keyframes.is_empty() {
             None
         } else {
-            if bundle.contact_sheet != "contact-sheet.png" {
+            if bundle.contact_sheet_mime().is_none() {
                 return Err(eyre!("unexpected capture sheet"));
             }
             let path = directory.join(&bundle.contact_sheet);
             let bytes = crate::capture_host::paste_source::read_regular(&path, 32 << 20)
                 .ok_or_else(|| eyre!("capture sheet unavailable"))?;
-            if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-                return Err(eyre!("invalid capture sheet"));
-            }
             Some(if terminal {
                 Sheet::Path(path.display().to_string())
             } else {
-                Sheet::Png(bytes)
+                Sheet::Png(
+                    scrawl_capture::contact_sheet::as_png(&bytes).map_err(|e| eyre!("{e:#}"))?,
+                )
             })
         };
         Ok(Self {
@@ -127,9 +126,14 @@ impl Paster {
         // without its keystroke grant, which would otherwise look like a
         // capture that landed.
         super::ensure_keystroke_access()?;
+        // A dictation's ⌘V just before keeps the clipboard until it settles.
+        self.settle.wait();
         // A capture's sheet and summary replace what a running dictation
         // watch has in front of it, exactly as another dictation would.
         super::note_paste();
+        let gap = super::pacing::shortcut_gap(
+            crate::dictation::context::frontmost_bundle_id().as_deref(),
+        );
         let revision = self.activity.revision();
         self.continuation.clear();
         self.prepared_clipboard = None;
@@ -142,7 +146,7 @@ impl Paster {
             capture.first(),
             &capture.summary,
             || self.activity.revision() == revision && target.unchanged(),
-            || crate::keyboard::post_command('v'),
+            || crate::keyboard::post_command_paced('v', gap),
             std::thread::sleep,
         )
     }

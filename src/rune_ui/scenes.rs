@@ -62,6 +62,14 @@ pub(super) const SCENES: &[Scene] = &[
         ui.settings.ui_language = Some("zh".into());
         crate::desktop::i18n::apply(Some("zh"));
     }),
+    ("chinese-dictation", |ui| {
+        *ui = portal_fixture();
+        ui.settings.transcription = crate::transcription::models::TranscriptionSelection {
+            model: TranscriptionModelId::Qwen3Asr06B,
+            language: "zh".into(),
+        };
+        ui.picker.installed = Some(vec![TranscriptionModelId::Qwen3Asr06B]);
+    }),
     ("menus", |ui| {
         *ui = portal_fixture();
         ui.open = Some(Menu::Microphone);
@@ -75,18 +83,6 @@ pub(super) const SCENES: &[Scene] = &[
     ("history", |ui| {
         *ui = portal_fixture();
         ui.history = history::HistoryPane::fixture();
-        ui.pane = Pane::History;
-    }),
-    ("history-menu", |ui| {
-        *ui = portal_fixture();
-        ui.history = history::HistoryPane::fixture();
-        ui.pane = Pane::History;
-        ui.open = Some(Menu::HistoryRetention);
-    }),
-    ("history-clear", |ui| {
-        *ui = portal_fixture();
-        ui.history = history::HistoryPane::fixture();
-        ui.history.clear_armed = true;
         ui.pane = Pane::History;
     }),
     // Labs › Dictation stats: the Stats button with its dialog open, the
@@ -315,10 +311,10 @@ pub(super) const SCENES: &[Scene] = &[
         ui.found.models = found::fixture();
         picker::all_fixture(ui);
     }),
-    // Japanese saved: Japanese models compared, SenseVoice downloading.
+    // Japanese saved: Japanese models compared, Granite Speech downloading.
     ("picker-japanese", |ui| {
         *ui = portal_fixture();
-        picker::japanese_fixture(ui, Some(TranscriptionModelId::SenseVoiceSmall));
+        picker::japanese_fixture(ui, Some(TranscriptionModelId::GraniteSpeech5));
     }),
     // Every model: the English-only ones fold away and switch the language.
     ("picker-japanese-all", |ui| {
@@ -642,6 +638,18 @@ pub(super) const SCENES: &[Scene] = &[
             view.update_status = DesktopUpdateStatus::Checking;
         }
     }),
+    // A check the person asked for, while it runs and once it answers.
+    ("mac-update-asked", |ui| {
+        *ui = mac_fixture();
+        ui.update_asked = true;
+        if let Some(view) = &mut ui.view {
+            view.update_status = DesktopUpdateStatus::Checking;
+        }
+    }),
+    ("mac-update-current", |ui| {
+        *ui = mac_fixture();
+        ui.update_asked = true;
+    }),
     ("mac-update-downloading", |ui| {
         *ui = mac_fixture();
         if let Some(view) = &mut ui.view {
@@ -726,9 +734,21 @@ pub(super) const SCENES: &[Scene] = &[
         ui.meetings.view = meetings::View::Settings;
         ui.pane = Pane::Meetings;
     }),
+    // Setup before anything is chosen: System audio to allow, Ask each
+    // time, and Calendar to connect.
     ("meetings-off", |ui| {
         *ui = mac_fixture();
         ui.settings.meetings.enabled = false;
+        ui.platform.system_audio = false;
+        ui.pane = Pane::Meetings;
+    }),
+    // Setup with System audio allowed and Calendar connected, its
+    // reminder offered beneath.
+    ("meetings-setup-ready", |ui| {
+        *ui = mac_fixture();
+        ui.settings.meetings.enabled = false;
+        ui.settings.meetings.calendar.connected = true;
+        ui.platform.calendar = platform::CalendarView::preview();
         ui.pane = Pane::Meetings;
     }),
     ("meetings-recording", |ui| {
@@ -746,11 +766,10 @@ pub(super) const SCENES: &[Scene] = &[
         ui.meetings.delete_armed = Some("preview-notes".into());
         ui.pane = Pane::Meetings;
     }),
-    // Labs › Delete transcript lines: two saved turns checked, the bar
-    // asking, then its one confirmation.
+    // Delete transcript lines: two saved turns checked, the bar asking,
+    // then its one confirmation.
     ("meetings-select", |ui| {
         *ui = mac_fixture();
-        ui.settings.labs.transcript_edits = true;
         ui.meetings.selection.select_lines(&[
             crate::meeting::TranscriptEntryKey {
                 source: crate::meeting::MeetingSource::System,
@@ -767,7 +786,6 @@ pub(super) const SCENES: &[Scene] = &[
     }),
     ("meetings-select-confirm", |ui| {
         *ui = mac_fixture();
-        ui.settings.labs.transcript_edits = true;
         ui.meetings.selection.select_lines(&[
             crate::meeting::TranscriptEntryKey {
                 source: crate::meeting::MeetingSource::System,
@@ -830,7 +848,7 @@ pub(super) const SCENES: &[Scene] = &[
     }),
     #[cfg(hex_capture)]
     ("mac-scrawl-open", |ui| {
-        scrawl_fixture(ui, true, |view| view.how_it_works = true);
+        scrawl_fixture(ui, true, |_| {});
         ui.advanced.push(Pane::Annotate);
         ui.settings.labs.annotate_replay = true;
     }),

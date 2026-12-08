@@ -28,7 +28,7 @@ pub(crate) const MAX_SOUNDS_LIKE: usize = 16;
 /// Most terms one transcription is biased toward, first in list order: the
 /// engine's own cap (`k_vocab_max_terms` in transcribe.cpp), which keeps the
 /// biasing a bounded cost per decode.
-const MAX_BIASED_TERMS: usize = 64;
+const MAX_BIASED_TERMS: usize = 128;
 /// Read limit for settings.json when reading it without loading `AppSettings`.
 const SETTINGS_READ_LIMIT: u64 = 4 * 1024 * 1024;
 
@@ -84,7 +84,7 @@ pub(crate) fn serialize_saved<S: serde::Serializer>(
 }
 
 /// How readily transcription swaps heard words for a vocabulary term that
-/// sounds like them (`docs/features/vocabulary.md`).
+/// sounds like them.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VocabularyBoost {
@@ -104,8 +104,8 @@ impl VocabularyBoost {
     fn nats(self) -> f32 {
         match self {
             Self::Off => 0.0,
-            Self::Light => 2.0,
-            Self::Normal => 2.5,
+            Self::Light => 1.0,
+            Self::Normal => 1.5,
             Self::Strong => 4.0,
         }
     }
@@ -171,10 +171,8 @@ pub(crate) fn for_capture<R>(terms: &[String], work: impl FnOnce() -> R) -> R {
     work()
 }
 
-/// The focused mode's own terms first, so the bias cap keeps them, then the
-/// shared list, then the terms this capture read from its window, each term
-/// once. Screen terms are lowest priority because they change with every
-/// window, and only a dictation hears them.
+/// Saved terms come first; unique screen terms follow. Each model applies its
+/// own term and character budget after this model-independent merge.
 fn transcription_entries() -> Vec<VocabularyEntry> {
     let shared = entries();
     if !DICTATING.with(Cell::get) {
@@ -195,23 +193,31 @@ fn transcription_entries() -> Vec<VocabularyEntry> {
     };
     #[cfg(not(target_os = "macos"))]
     let _ = focused;
-    let screen = SCREEN_TERMS.with(|terms| screen_entries(&terms.borrow()));
-    if screen.is_empty() {
-        return shared;
-    }
-    merged(&shared, &screen)
+    SCREEN_TERMS.with(|terms| prioritize_screen(&shared, &terms.borrow()))
 }
 
-/// Labs › Words on screen's terms as entries with no "sounds like"
-/// spellings.
-fn screen_entries(terms: &[String]) -> Vec<VocabularyEntry> {
-    terms
+/// Saved and mode vocabulary owns the first slots. Screen terms use only
+/// remaining capacity, never displacing a saved spelling or pronunciation.
+pub(crate) fn prioritize_screen(
+    base: &[VocabularyEntry],
+    screen_terms: &[String],
+) -> Vec<VocabularyEntry> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<_> = base
         .iter()
-        .map(|term| VocabularyEntry {
-            term: term.clone(),
-            sounds_like: Vec::new(),
-        })
-        .collect()
+        .filter(|entry| seen.insert(entry.term.to_lowercase()))
+        .cloned()
+        .collect();
+    for raw in screen_terms {
+        let term = clean(raw);
+        if !term.is_empty() && seen.insert(term.to_lowercase()) {
+            out.push(VocabularyEntry {
+                term,
+                sounds_like: Vec::new(),
+            });
+        }
+    }
+    out
 }
 
 /// `first`, then the entries of `then` whose term `first` lacks, in any case.
@@ -277,13 +283,26 @@ pub(crate) fn transcription_bias()
     if boost == VocabularyBoost::Off {
         return None;
     }
-    bias_for(&transcription_entries(), boost)
+    let entries = transcription_entries();
+    if DICTATING.with(Cell::get) {
+        SCREEN_TERMS.with(|screen| bias_for_with_screen(&entries, &screen.borrow(), boost))
+    } else {
+        bias_for(&entries, boost)
+    }
 }
 
 /// The bias these entries produce, without the Labs switch and globals
 /// [`transcription_bias`] reads first.
 pub(crate) fn bias_for(
     entries: &[VocabularyEntry],
+    boost: VocabularyBoost,
+) -> Option<(Vec<String>, transcribe_cpp::ParakeetVocabularyOptions)> {
+    bias_for_with_screen(entries, &[], boost)
+}
+
+fn bias_for_with_screen(
+    entries: &[VocabularyEntry],
+    screen_terms: &[String],
     boost: VocabularyBoost,
 ) -> Option<(Vec<String>, transcribe_cpp::ParakeetVocabularyOptions)> {
     let entries = &entries[..entries.len().min(MAX_BIASED_TERMS)];
@@ -300,11 +319,27 @@ pub(crate) fn bias_for(
                 .map(move |spelling| (index, spelling.clone()))
         })
         .collect();
+    let contextual_terms = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            let on_screen = screen_terms
+                .iter()
+                .any(|term| term.eq_ignore_ascii_case(&entry.term));
+            let corroborated = if on_screen {
+                !crate::dictation::short_terms::is_short_english_stopword(&entry.term)
+            } else {
+                crate::dictation::short_terms::is_corroborated_short_identifier(&entry.term, false)
+            };
+            corroborated.then_some(index)
+        })
+        .collect();
     Some((
         entries.iter().map(|entry| entry.term.clone()).collect(),
         transcribe_cpp::ParakeetVocabularyOptions {
             boost: Some(boost.nats()),
             sounds_like,
+            contextual_terms,
         },
     ))
 }
@@ -428,31 +463,63 @@ fn correct(transcript: &mut transcribe_cpp::Transcript, corrections: &SoundsLike
 /// the front, dropping the first (most important) terms, so the list stays
 /// well inside it. Qwen3-ASR's system message has far more room; the bound
 /// keeps a long list from crowding out the audio or being echoed.
+/// Maximum vocabulary terms passed to Qwen3-ASR's system-message `vocabulary`
+/// slot, preventing long screen-term lists from triggering prompt echoes.
+pub(crate) const MAX_QWEN_TERMS: usize = 48;
+pub(crate) const QWEN_VOCABULARY_CHARS: usize = 1_000;
+
 pub(crate) fn prompt_chars(architecture: &str) -> Option<usize> {
     match architecture {
         "whisper" => Some(500),
-        "qwen3_asr" => Some(1_000),
         _ => None,
     }
 }
 
 /// How many of `entries`, first in list order, a model of this
-/// architecture reads: Parakeet's bias cap, or the terms that fit the
-/// prompt. The same budget [`transcription_bias`] and
-/// [`transcription_prompt`] apply.
+/// architecture reads: Parakeet's bias cap, Qwen3-ASR's term/character cap,
+/// or the terms that fit Whisper's prompt.
 pub(crate) fn terms_read(entries: &[VocabularyEntry], architecture: &str) -> usize {
-    if architecture == "parakeet" {
-        return entries.len().min(MAX_BIASED_TERMS);
+    match architecture {
+        "parakeet" => entries.len().min(MAX_BIASED_TERMS),
+        "qwen3_asr" => vocabulary_terms_count(entries, MAX_QWEN_TERMS, QWEN_VOCABULARY_CHARS),
+        _ => prompt_chars(architecture).map_or(0, |max_chars| prompt_terms(entries, max_chars)),
     }
-    prompt_chars(architecture).map_or(0, |max_chars| prompt_terms(entries, max_chars))
 }
 
-/// The context prompt Whisper and Qwen3-ASR runs read: the first terms in
-/// list order, comma-separated so the echo filter can recognise the list,
-/// and as many as fit `max_chars`. The bias's term cap is Parakeet's and
-/// does not apply here; the character budget is the prompt's own limit.
-/// `None` while the list is empty. Read at the start of each run, like the
-/// bias.
+/// The vocabulary terms Qwen3-ASR runs pass through `RunOptions::vocabulary`
+/// (formatted space-joined by `transcribe.cpp`): capped at `max_terms` and
+/// `max_chars`.
+pub(crate) fn transcription_terms(max_terms: usize, max_chars: usize) -> Vec<String> {
+    terms_for(&transcription_entries(), max_terms, max_chars)
+}
+
+fn terms_for(entries: &[VocabularyEntry], max_terms: usize, max_chars: usize) -> Vec<String> {
+    entries[..vocabulary_terms_count(entries, max_terms, max_chars)]
+        .iter()
+        .map(|entry| entry.term.clone())
+        .collect()
+}
+
+fn vocabulary_terms_count(
+    entries: &[VocabularyEntry],
+    max_terms: usize,
+    max_chars: usize,
+) -> usize {
+    let limit = entries.len().min(max_terms);
+    let mut chars = 0;
+    for (index, entry) in entries[..limit].iter().enumerate() {
+        let separator = usize::from(index > 0);
+        chars += separator + entry.term.chars().count();
+        if chars > max_chars {
+            return index;
+        }
+    }
+    limit
+}
+
+/// The context prompt Whisper runs read: the first terms in list order,
+/// comma-separated so the echo filter can recognise the list, and as many as
+/// fit `max_chars`. `None` while the list is empty.
 pub(crate) fn transcription_prompt(max_chars: usize) -> Option<String> {
     prompt_for(&transcription_entries(), max_chars)
 }
@@ -670,8 +737,7 @@ mod tests {
             vocabulary: Vec<VocabularyEntry>,
         }
         let file: File = serde_json::from_str(
-            r#"{"vocabulary": ["Rune", {"term": "OpenCode", "sounds_like": ["open code"]},
-                {"term": "Kaffar"}]}"#,
+            "{\"vocabulary\": [\"Rune\", {\"term\": \"OpenCode\", \"sounds_like\": [\"open code\"]}, {\"term\": \"Kaffar\"}]}",
         )
         .unwrap();
         assert_eq!(
@@ -721,16 +787,97 @@ mod tests {
     }
 
     #[test]
-    fn a_captures_screen_terms_come_last_and_leave_with_it() {
-        apply(&[entry("OpenCode", &[])], VocabularyBoost::Normal);
-        let terms = vec!["opencode".to_string(), "Qdrant".to_string()];
+    fn a_captures_screen_terms_follow_saved_terms_and_leave_with_it() {
+        apply(
+            &[entry("StaleTerm", &[]), entry("OpenCode", &["open code"])],
+            VocabularyBoost::Normal,
+        );
+        let terms = vec!["Qdrant".to_string(), "opencode".to_string()];
         let inside = for_dictation(|| for_capture(&terms, transcription_entries));
-        assert_eq!(inside, [entry("OpenCode", &[]), entry("Qdrant", &[])]);
+        assert_eq!(
+            inside,
+            [
+                entry("StaleTerm", &[]),
+                entry("OpenCode", &["open code"]),
+                entry("Qdrant", &[]),
+            ]
+        );
         // A later job, such as a local API request or a meeting, hears none.
         assert_eq!(
             for_dictation(transcription_entries),
-            [entry("OpenCode", &[])]
+            [entry("StaleTerm", &[]), entry("OpenCode", &["open code"])]
         );
+    }
+
+    #[test]
+    fn screen_terms_never_evict_saved_vocabulary_from_qwen() {
+        let saved = vec![
+            entry("Hex", &[]),
+            entry("OpenCode", &["open code"]),
+            entry("Rune", &[]),
+        ];
+        let screen: Vec<String> = (0..24).map(|i| format!("ScreenWord{i}")).collect();
+        let combined = prioritize_screen(&saved, &screen);
+        assert_eq!(&combined[..saved.len()], saved.as_slice());
+        let terms = terms_for(&combined, MAX_QWEN_TERMS, QWEN_VOCABULARY_CHARS);
+        for entry in &saved {
+            assert!(terms.contains(&entry.term));
+        }
+        assert_eq!(terms.len(), 27);
+        let saved_many: Vec<_> = (0..24).map(|i| entry(&format!("Saved{i}"), &[])).collect();
+        let all = terms_for(
+            &prioritize_screen(&saved_many, &screen),
+            MAX_QWEN_TERMS,
+            QWEN_VOCABULARY_CHARS,
+        );
+        assert_eq!(all.len(), 48);
+        assert_eq!(all[17], "Saved17");
+        assert_eq!(
+            all[..24],
+            saved_many
+                .iter()
+                .map(|e| e.term.clone())
+                .collect::<Vec<_>>()
+        );
+        let full: Vec<_> = (0..160).map(|i| entry(&format!("Saved{i}"), &[])).collect();
+        let merged = prioritize_screen(&full, &screen);
+        assert_eq!(&merged[..full.len()], full.as_slice());
+        assert_eq!(merged.len(), full.len() + screen.len());
+        let saved = &full[..48];
+        let merged = prioritize_screen(saved, &screen);
+        assert_eq!(terms_for(&merged, 128, usize::MAX).len(), 72);
+        assert_eq!(terms_for(&merged, 128, usize::MAX)[48], "ScreenWord0");
+        assert!(prompt_for(&merged, 500).unwrap().contains("ScreenWord0"));
+        assert_eq!(
+            prioritize_screen(&[entry("Rune", &[]), entry("RUNE", &[])], &["rune".into()]).len(),
+            1
+        );
+        assert_eq!(
+            terms_for(&full, MAX_QWEN_TERMS, QWEN_VOCABULARY_CHARS).len(),
+            48
+        );
+    }
+
+    #[test]
+    fn corroborated_short_tech_terms_bias_while_english_stopwords_never_do() {
+        let entries = vec![
+            entry("git", &[]),
+            entry("tsx", &[]),
+            entry("NaN", &[]),
+            entry("the", &[]),
+            entry("run", &[]),
+            entry("key", &[]),
+            entry("zip", &[]),
+            entry("Run", &["ron"]),
+        ];
+        let (_, opts) = bias_for_with_screen(
+            &entries,
+            &["the".into(), "run".into(), "key".into(), "zip".into()],
+            VocabularyBoost::Normal,
+        )
+        .unwrap();
+        assert_eq!(opts.contextual_terms, [0, 1, 2]);
+        assert_eq!(opts.sounds_like, [(7, "ron".into())]);
     }
 
     #[test]
@@ -790,11 +937,12 @@ mod tests {
             entry("Cappuccino", &["capuchin", "cap a chino"]),
             entry("Rune", &[]),
         ];
-        list.extend((0..70).map(|index| entry(&format!("term {index}"), &["x"])));
+        list.extend((0..140).map(|index| entry(&format!("term {index}"), &["x"])));
         let (terms, options) = bias_for(&list, VocabularyBoost::Strong).unwrap();
         assert_eq!(terms.len(), MAX_BIASED_TERMS);
         assert_eq!(terms[..2], ["Cappuccino", "Rune"]);
         assert_eq!(options.boost, Some(4.0));
+        assert!(options.contextual_terms.is_empty());
         assert_eq!(
             options.sounds_like[..2],
             [(0, "capuchin".into()), (0, "cap a chino".into())]
@@ -806,6 +954,9 @@ mod tests {
                 .iter()
                 .all(|(index, _)| *index < MAX_BIASED_TERMS)
         );
+        let (_, with_screen) =
+            bias_for_with_screen(&list[..4], &["rune".into()], VocabularyBoost::Normal).unwrap();
+        assert_eq!(with_screen.contextual_terms, [1]);
     }
 
     #[test]
@@ -1026,10 +1177,10 @@ mod tests {
         assert_eq!(prompt_for(&list, 20).as_deref(), Some("Kaffar, Rodolfo"));
         assert_eq!(prompt_for(&list, 3), None);
         assert_eq!(prompt_for(&[], 100), None);
-        let many: Vec<_> = (0..100).map(|n| entry(&format!("T{n}"), &[])).collect();
+        let many: Vec<_> = (0..160).map(|n| entry(&format!("T{n}"), &[])).collect();
         // Only the character budget limits the prompt, not the bias's term cap.
         let prompt = prompt_for(&many, 10_000).unwrap();
-        assert_eq!(prompt.split(", ").count(), 100);
+        assert_eq!(prompt.split(", ").count(), 160);
         let prompt = prompt_for(&many, 1_000).unwrap();
         assert!(prompt.split(", ").count() > MAX_BIASED_TERMS);
         assert!(prompt.chars().count() <= 1_000);
@@ -1042,23 +1193,27 @@ mod tests {
             .collect();
         for count in [0, 1, 20, 40, 64, 65, 200] {
             let list = &many[..count];
-            for architecture in ["whisper", "qwen3_asr"] {
-                let prompt = prompt_for(list, prompt_chars(architecture).unwrap());
-                let taken = prompt.map_or(0, |prompt| prompt.split(", ").count());
-                assert_eq!(
-                    terms_read(list, architecture),
-                    taken,
-                    "{architecture} {count}"
-                );
-            }
+            let whisper_prompt = prompt_for(list, prompt_chars("whisper").unwrap());
+            let whisper_taken = whisper_prompt.map_or(0, |prompt| prompt.split(", ").count());
+            assert_eq!(
+                terms_read(list, "whisper"),
+                whisper_taken,
+                "whisper {count}"
+            );
+            let qwen_taken = terms_for(list, MAX_QWEN_TERMS, QWEN_VOCABULARY_CHARS).len();
+            assert_eq!(
+                terms_read(list, "qwen3_asr"),
+                qwen_taken,
+                "qwen3_asr {count}"
+            );
             let biased =
                 bias_for(list, VocabularyBoost::Normal).map_or(0, |(terms, _)| terms.len());
             assert_eq!(terms_read(list, "parakeet"), biased);
             assert_eq!(terms_read(list, "sense_voice"), 0);
         }
         assert_eq!(terms_read(&many, "parakeet"), MAX_BIASED_TERMS);
-        assert!(terms_read(&many, "whisper") < terms_read(&many, "qwen3_asr"));
-        assert!(terms_read(&many, "qwen3_asr") < many.len());
+        assert_eq!(terms_read(&many, "qwen3_asr"), MAX_QWEN_TERMS);
+        assert!(terms_read(&many, "whisper") < many.len());
     }
 
     #[test]
@@ -1086,7 +1241,10 @@ mod tests {
             serde_json::to_value(VocabularyBoost::Strong).unwrap(),
             serde_json::json!("strong")
         );
-        assert_eq!(VocabularyBoost::default().nats(), 2.5);
+        assert_eq!(VocabularyBoost::default().nats(), 1.5);
+        assert!(VocabularyBoost::Off.nats() < VocabularyBoost::Light.nats());
+        assert!(VocabularyBoost::Light.nats() < VocabularyBoost::Normal.nats());
+        assert!(VocabularyBoost::Normal.nats() < VocabularyBoost::Strong.nats());
     }
 
     #[test]

@@ -3,7 +3,7 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::mpsc::{self, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -15,6 +15,8 @@ use crate::desktop::events::now_ms;
 use crate::durable::{lock_contended, sync_directory, sync_file};
 
 const SAMPLE_RATE: u32 = 16_000;
+/// A recording's first-audio time before any audio has arrived.
+const NO_AUDIO_YET: u64 = u64::MAX;
 /// Beside the manifest of a meeting Hex quit while recording or during its
 /// final transcription: its audio is
 /// saved and its final transcript runs at the next launch.
@@ -39,8 +41,9 @@ mod os;
 #[path = "meeting/windows.rs"]
 mod os;
 pub(crate) mod window_title;
-/// Linux's Trash, for capture retention too: distros ship no `trash` command.
-#[cfg(target_os = "linux")]
+/// Linux's Trash and Windows' Recycle Bin, for capture retention and the
+/// Annotate list too: distros ship no `trash` command.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) use os::move_to_trash;
 #[cfg(target_os = "macos")]
 pub(crate) use os::{
@@ -49,16 +52,19 @@ pub(crate) use os::{
     system_audio_authorization, system_audio_ready,
 };
 pub(crate) use os::{open_folder, reveal};
+pub(crate) mod active;
 mod delete;
 mod delta;
 mod echo;
 mod edit;
+mod entry;
 mod export_name;
 mod finish;
 pub(crate) mod finished_events;
 pub(crate) mod generator;
 #[cfg(target_os = "macos")]
 pub(crate) mod import;
+mod language;
 #[cfg(any(target_os = "windows", test))]
 mod loopback_route;
 mod markdown;
@@ -66,41 +72,48 @@ pub(crate) mod mcp;
 mod notes;
 mod notes_file;
 pub mod query;
+pub mod radar;
 mod recording;
 mod recovery;
 mod retention;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) mod runtime;
 pub(crate) mod seen_calls;
+mod speakers;
 pub(crate) mod sweep;
 mod transcript;
 mod turn;
 mod warning;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) mod watcher;
-pub use capture::{microphone_muted, track_levels};
+mod write;
+pub use capture::{TrackActivity, microphone_muted, track_activity, track_levels};
 #[cfg(all(debug_assertions, target_os = "macos"))]
 pub use chapters::chapters_file;
 #[cfg(target_os = "macos")]
 pub use chapters::section_for_id;
-pub use chapters::{Chapter, chapter_entries, section_markdown};
+pub use chapters::{Chapter, chapter_entries};
 #[cfg(test)]
 pub use delete::DeleteRefusal;
 pub use delete::{DeleteError, TrashedMeeting, delete, trash};
 pub use delta::*;
+pub use entry::{MeetingSource, TranscriptEntry, TranscriptEntryKey};
 pub(crate) use finish::keep_or_discard;
 pub use markdown::{
-    live_transcript_markdown, render_turns_markdown, speaker_label, transcript_markdown,
-    transcript_markdown_with,
+    live_transcript_markdown, render_turns_markdown, section_markdown, transcript_markdown,
 };
 pub use notes::{MeetingNotes, display_title, notes_in_progress, notes_wanted, spawn_summary};
 #[cfg(all(debug_assertions, target_os = "macos"))]
 pub use notes::{summarize, summarize_file};
+pub use radar::playback_muted;
 pub use recording::recording;
 #[cfg(test)]
 pub use retention::audio_expired;
 pub use retention::{expire, expire_audio, list, retention_for};
-pub use transcript::TranscriptReader;
+pub use speakers::{Label, Labels, SpeakerName, Speakers, Tracks};
+#[cfg(test)]
+pub use speakers::{NameSource, SpeakerId};
+pub use transcript::{TranscriptReader, final_progress};
 pub use turn::coalesce_transcript;
 pub use warning::TrackWarning;
 
@@ -161,6 +174,24 @@ pub enum RecordingUpdate {
     Transcribing,
 }
 
+/// Toggles meeting recording from `meetings.hotkey` (Labs › Meeting shortcut):
+/// starts a manual meeting when idle, or stops the active recording. Gated
+/// here as well as at shortcut registration and on the controller thread.
+pub fn toggle_from_shortcut() {
+    if !crate::labs::meeting_shortcut() || !crate::app_settings::meetings_enabled() {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    let result = crate::macos_rune::runtime()
+        .ok_or_else(|| "Hex's runtime is not running".to_owned())
+        .and_then(|runtime| runtime.meeting(MeetingRequest::Toggle));
+    #[cfg(not(target_os = "macos"))]
+    let result = runtime::request(MeetingRequest::Toggle);
+    if let Err(error) = result {
+        tracing::warn!(%error, "could not toggle meeting recording from shortcut");
+    }
+}
+
 pub fn default_title(app: Option<&str>, created_at_ms: u64) -> String {
     titled(app, &transcript::LocalTime::from_ms(created_at_ms).clock())
 }
@@ -180,6 +211,15 @@ pub enum MeetingRequest {
         title: Option<String>,
     },
     Stop,
+    /// Stop the recording only if it is meeting `id`; any other recording,
+    /// or one still starting without an id, keeps going. The recorder checks
+    /// this itself, so a stop that raced a new recording never ends it.
+    StopMeeting {
+        id: String,
+    },
+    /// Start a manual meeting when idle, or stop the active recording
+    /// (Labs › Meeting shortcut).
+    Toggle,
     /// Regenerate Apple Intelligence notes for a completed meeting.
     Summarize(String),
     /// Import a local audio file as a meeting (macOS; Labs › Import audio).
@@ -193,6 +233,9 @@ pub enum MeetingRequest {
     /// Leave Hex's microphone out of the recording under way, or put it back
     /// (macOS; Labs › Mute the microphone while recording).
     SetMicrophoneMuted(bool),
+    /// Mute call playback to ears while continuing to record and transcribe,
+    /// or restore it (macOS; Labs › Meeting radar).
+    SetPlaybackMuted(bool),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -271,15 +314,13 @@ pub struct MeetingManifest {
     /// labelled Speaker.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub imported: bool,
+    /// The remote speakers this meeting could name; a transcript line's
+    /// `speaker` is an id in this table. Empty unless something named one.
+    #[serde(default, skip_serializing_if = "Speakers::is_empty")]
+    pub speakers: Speakers,
 }
 
 impl MeetingManifest {
-    /// What a transcript line's source is called in the user's Markdown: an
-    /// imported meeting has one track, so every turn is just Speaker.
-    pub fn speaker_label(&self, source: MeetingSource) -> &'static str {
-        markdown::speaker_label(source, self.imported)
-    }
-
     /// Where `title` came from, inferred for manifests that predate the field.
     pub fn title_source(&self) -> TitleSource {
         self.title_source.unwrap_or_else(|| {
@@ -342,78 +383,10 @@ pub struct TrackGap {
     pub duration_ms: u64,
 }
 
-/// A source that resumes after at least this much silence is padded back
-/// onto the timeline. Ordinary callback jitter and clock drift stay below it.
-const GAP_PAD_THRESHOLD_MS: u64 = 1_000;
-
-/// Samples missing before `packet`, judged from its arrival on the shared
-/// capture clock against the samples this track already holds. Packets are
-/// stamped as they finish, so the packet's own length is subtracted; the
-/// estimate errs toward padding slightly too little rather than too much.
-fn missing_samples(track: &TrackManifest, packet: &AudioPacket) -> u64 {
-    let Some(first_arrival_us) = track.first_arrival_us else {
-        return 0;
-    };
-    let elapsed_us = packet.arrival_us.saturating_sub(first_arrival_us);
-    let expected_start = (u128::from(elapsed_us) * u128::from(packet.sample_rate) / 1_000_000)
-        .saturating_sub(packet.samples.len() as u128) as u64;
-    let missing = expected_start.saturating_sub(track.samples);
-    if missing * 1_000 >= GAP_PAD_THRESHOLD_MS * u64::from(packet.sample_rate) {
-        missing
-    } else {
-        0
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
-pub struct TranscriptEntry {
-    pub source: MeetingSource,
-    pub start_ms: u64,
-    pub end_ms: u64,
-    pub text: String,
-}
-
-/// Identifies one published transcript line by its speaker and exact span,
-/// not its text: the Meetings pane carries these keys so an edit deletes the
-/// lines it showed even if the words were rewritten meanwhile.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
-pub struct TranscriptEntryKey {
-    pub source: MeetingSource,
-    pub start_ms: u64,
-    pub end_ms: u64,
-}
-
-impl TranscriptEntryKey {
-    pub fn of(entry: &TranscriptEntry) -> Self {
-        Self {
-            source: entry.source,
-            start_ms: entry.start_ms,
-            end_ms: entry.end_ms,
-        }
-    }
-
-    pub fn matches(self, entry: &TranscriptEntry) -> bool {
-        self.source == entry.source
-            && self.start_ms == entry.start_ms
-            && self.end_ms == entry.end_ms
-    }
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MeetingSource {
-    System,
-    Microphone,
-}
-
-impl MeetingSource {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::System => "Them",
-            Self::Microphone => "You",
-        }
-    }
-}
+#[cfg(test)]
+use audio_writer::missing_samples;
+use audio_writer::write_tracks;
+mod audio_writer;
 
 struct AudioPacket {
     source: MeetingSource,
@@ -431,6 +404,7 @@ struct AudioPacket {
 struct CaptureStats {
     system: TrackManifest,
     microphone: TrackManifest,
+    error: Option<String>,
 }
 
 struct ActiveMeeting {
@@ -495,6 +469,7 @@ pub fn record(
     let created_at_ms = now_ms();
     let id = format!("{created_at_ms}-{}", std::process::id());
     let meeting_dir = root()?.join(&id);
+    let _carryover = speakers::CarryoverScope(meeting_dir.clone());
     fs::create_dir_all(&meeting_dir).wrap_err("could not create meeting directory")?;
     set_owner_only(&meeting_dir, true)?;
     let _active = ActiveMeeting::acquire(&meeting_dir)?;
@@ -552,6 +527,7 @@ pub fn record(
         notes_export_removed: false,
         audio_removed_at_ms: None,
         imported: false,
+        speakers: Speakers::default(),
     };
     set_title_source(&mut manifest, title_source);
     write_manifest(&meeting_dir, &manifest)?;
@@ -563,11 +539,23 @@ pub fn record(
         let (sender, receiver) = mpsc::sync_channel::<AudioPacket>(128);
         let system_drops = Arc::new(AtomicU64::new(0));
         let microphone_drops = Arc::new(AtomicU64::new(0));
-        let mut rolling =
-            transcript::Rolling::start(meeting_dir.clone(), transcription_selection.clone());
+        // Labs › Speaker names: the in-call transcript's speaker table
+        // arrives here each time it changes, for the manifest.
+        let live_speakers = speakers::LiveTable::default();
+        let mut rolling = transcript::Rolling::start(
+            meeting_dir.clone(),
+            transcription_selection.clone(),
+            speakers::LiveNames::handing_to(live_speakers.clone()),
+        );
         let rolling_feed = rolling.feed();
         let writer_dir = meeting_dir.clone();
-        let writer = thread::spawn(move || write_tracks(&writer_dir, receiver, rolling_feed));
+        // When the first audio arrived on the capture clock, in microseconds:
+        // where the transcript's lines, and the speaker reader, count from.
+        let first_audio = Arc::new(AtomicU64::new(NO_AUDIO_YET));
+        let writer_first_audio = first_audio.clone();
+        let writer = thread::spawn(move || {
+            write_tracks(&writer_dir, receiver, rolling_feed, &writer_first_audio)
+        });
         let cleanup_failed_setup =
             |sender: SyncSender<AudioPacket>, writer: thread::JoinHandle<Result<CaptureStats>>| {
                 drop(sender);
@@ -581,6 +569,7 @@ pub fn record(
             source,
             sender: sender.clone(),
             drops: drops.clone(),
+            delivered: Arc::new(AtomicU64::new(0)),
             clock: capture_clock,
             // The system supervisor fills this in with its own watch.
             system_silence: None,
@@ -612,8 +601,18 @@ pub fn record(
         }
 
         let started = Instant::now();
+        // Labs › Speaker names: reads who the call app shows speaking, for
+        // as long as the recording runs.
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let speaker_reader = speakers::SpeakerReader::start(
+            &meeting_dir,
+            start.application.as_deref(),
+            capture_clock,
+            first_audio,
+            rolling.floor_transitions(),
+        );
         let titles = notes::ProvisionalTitles::start(manifest.id.clone());
-        let live_chapters = crate::labs::live_chapters()
+        let live_chapters = crate::app_settings::meeting_live_chapters()
             .then(|| chapters::LiveChapters::start(manifest.id.clone()));
         println!("Recording '{}' (Ctrl-C to stop)", manifest.title);
         let take_updates = |manifest: &mut MeetingManifest| {
@@ -622,6 +621,9 @@ pub fn record(
             }
             if let Some(chapters) = live_chapters.as_ref().and_then(|live| live.take()) {
                 record_chapters(&meeting_dir, manifest, chapters, updates.as_ref());
+            }
+            if let Some(speakers) = live_speakers.take() {
+                record_speakers(&meeting_dir, manifest, speakers);
             }
             // Written as soon as the microphone is warned about, so a crash
             // while recording still says it was digitally silent.
@@ -642,6 +644,8 @@ pub fn record(
         drop(microphone_capture);
         drop(sender);
         drop(sleep_prevention);
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        drop(speaker_reader);
 
         manifest.ended_at_ms = Some(now_ms());
         manifest.duration_ms = Some(started.elapsed().as_millis() as u64);
@@ -672,8 +676,9 @@ pub fn record(
             );
             return Ok(manifest);
         }
-        let capture_error =
-            (!has_recorded_audio(&manifest)).then(|| "no meeting audio was captured".to_string());
+        let capture_error = stats.error.or_else(|| {
+            (!has_recorded_audio(&manifest)).then(|| "no meeting audio was captured".to_string())
+        });
         prepare_for_transcription(
             &meeting_dir,
             &mut manifest,
@@ -765,22 +770,29 @@ fn record_chapters(
     }
 }
 
-/// Records where the title came from, which only live chapters read; with
-/// the experiment off, a manifest that has neither stays as it was.
+/// Saves the speaker table the in-call transcript's lines now point into.
+fn record_speakers(directory: &Path, manifest: &mut MeetingManifest, speakers: Speakers) {
+    keep_rename(directory, manifest);
+    manifest.speakers = speakers;
+    if let Err(error) = write_manifest(directory, manifest) {
+        tracing::warn!(%error, meeting = manifest.id, "could not record meeting speakers");
+    }
+}
+
+/// Records where the title came from, which live chapters read; with
+/// `meetings.live_chapters` off, a manifest that has neither stays as it was.
 fn set_title_source(manifest: &mut MeetingManifest, source: TitleSource) {
     if manifest.title_source.is_some()
         || !manifest.chapters.is_empty()
-        || crate::labs::live_chapters()
+        || crate::app_settings::meeting_live_chapters()
     {
         manifest.title_source = Some(source);
     }
 }
 
-/// Keeps a rename made while recording (Labs).
+/// Keeps a rename made while recording.
 fn keep_rename(directory: &Path, manifest: &mut MeetingManifest) {
-    if crate::labs::live_chapters() {
-        adopt_rename(directory, manifest);
-    }
+    adopt_rename(directory, manifest);
 }
 
 /// The recorder rewrites the manifest from memory, so it adopts a user
@@ -870,95 +882,6 @@ fn prepare_for_transcription(
     write_manifest(directory, manifest)
 }
 
-fn write_tracks(
-    directory: &Path,
-    receiver: Receiver<AudioPacket>,
-    mut rolling: Option<transcript::RollingFeed>,
-) -> Result<CaptureStats> {
-    let mut system = None;
-    let mut microphone = None;
-    let mut stats = CaptureStats::default();
-    stats.system.file = "system.wav".into();
-    stats.microphone.file = "microphone.wav".into();
-    while let Ok(mut packet) = receiver.recv() {
-        let (writer, track, file_name) = match packet.source {
-            MeetingSource::System => (&mut system, &mut stats.system, "system.wav"),
-            MeetingSource::Microphone => (&mut microphone, &mut stats.microphone, "microphone.wav"),
-        };
-        if let Some(rate) = track.sample_rate
-            && rate != packet.sample_rate
-        {
-            return Err(eyre!(
-                "{file_name} sample rate changed from {rate} to {}",
-                packet.sample_rate
-            ));
-        }
-        track.sample_rate = Some(packet.sample_rate);
-        if writer.is_none() {
-            let path = directory.join(file_name);
-            let created = WavWriter::create(
-                &path,
-                WavSpec {
-                    channels: 1,
-                    sample_rate: packet.sample_rate,
-                    bits_per_sample: 32,
-                    sample_format: SampleFormat::Float,
-                },
-            )?;
-            set_owner_only(&path, false)?;
-            *writer = Some(created);
-        }
-        let writer = writer
-            .as_mut()
-            .ok_or_else(|| eyre!("could not initialize {file_name}"))?;
-        if let Some(pts_us) = packet.pts_us {
-            track.first_pts_us.get_or_insert(pts_us);
-            track.last_pts_us = Some(pts_us);
-        }
-        let missing = missing_samples(track, &packet);
-        if missing > 0 {
-            let rate = u64::from(packet.sample_rate);
-            track.gaps.push(TrackGap {
-                start_ms: track.samples * 1_000 / rate,
-                duration_ms: missing * 1_000 / rate,
-            });
-            tracing::warn!(
-                source = ?packet.source,
-                gap_ms = missing * 1_000 / rate,
-                "meeting source resumed after a gap; padding silence"
-            );
-            for _ in 0..missing {
-                writer.write_sample(0.0)?;
-            }
-            track.samples += missing;
-        }
-        track.first_arrival_us.get_or_insert(packet.arrival_us);
-        packet.position = track.samples;
-        track.samples += packet.samples.len() as u64;
-        for &sample in &packet.samples {
-            writer.write_sample(sample)?;
-        }
-        if let Some(rolling) = &mut rolling {
-            rolling.offer(&packet);
-        }
-    }
-    if let Some(rolling) = &mut rolling {
-        rolling.flush();
-    }
-    finalize_track(directory.join("system.wav"), system)?;
-    finalize_track(directory.join("microphone.wav"), microphone)?;
-    Ok(stats)
-}
-
-fn finalize_track(path: PathBuf, writer: Option<WavWriter<BufWriter<File>>>) -> Result<()> {
-    if let Some(writer) = writer {
-        writer.finalize()?;
-        Ok(sync_file(&path)?)
-    } else {
-        create_empty_track(path)
-    }
-}
-
 fn create_empty_track(path: PathBuf) -> Result<()> {
     WavWriter::create(
         &path,
@@ -980,12 +903,15 @@ fn transcribe(
     selection: &crate::transcription::models::TranscriptionSelection,
     rolling: Option<transcript::RollingOutcome>,
 ) -> Result<()> {
-    let (transcript, echo_suppressed) =
-        transcript::transcribe(directory, manifest, selection, rolling)?;
+    let (transcript, entry_words, echo_suppressed) =
+        transcript::transcribe_timed(directory, manifest, selection, rolling)?;
     manifest.echo_suppressed_utterances = echo_suppressed;
+    // Labs › Speaker names: the lines and the manifest's table, from what
+    // the speaker reader saved beside the recording.
+    let transcript = speakers::name_transcript_timed(directory, manifest, transcript, &entry_words);
     // Transcription takes a while; the headings use a rename made meanwhile.
     keep_rename(directory, manifest);
-    publish_transcript_files(directory, &display_title(manifest), &transcript)?;
+    publish_transcript_files(directory, manifest, &transcript)?;
 
     match transcript::export_markdown(
         &crate::app_settings::meeting_output_folder(),
@@ -1012,28 +938,45 @@ fn transcribe(
 /// pair. Final publication and a transcript edit write the same files.
 pub(super) fn publish_transcript_files(
     directory: &Path,
-    title: &str,
+    manifest: &MeetingManifest,
     entries: &[TranscriptEntry],
 ) -> Result<()> {
+    let labels = Labels::by_track(&manifest.speakers);
     let ndjson_temporary = directory.join("transcript.ndjson.tmp");
     let markdown_temporary = directory.join("transcript.md.tmp");
-    let mut ndjson = BufWriter::new(File::create(&ndjson_temporary)?);
-    let mut markdown = BufWriter::new(File::create(&markdown_temporary)?);
-    set_owner_only(&ndjson_temporary, false)?;
-    set_owner_only(&markdown_temporary, false)?;
-    writeln!(markdown, "# {title}\n")?;
-    for entry in entries {
-        serde_json::to_writer(&mut ndjson, entry)?;
-        ndjson.write_all(b"\n")?;
-        writeln!(markdown, "{}", markdown_line(entry))?;
+    let written = (|| -> Result<()> {
+        let mut ndjson = BufWriter::new(File::create(&ndjson_temporary)?);
+        let mut markdown = BufWriter::new(File::create(&markdown_temporary)?);
+        set_owner_only(&ndjson_temporary, false)?;
+        set_owner_only(&markdown_temporary, false)?;
+        writeln!(markdown, "# {}\n", display_title(manifest))?;
+        for entry in entries {
+            serde_json::to_writer(&mut ndjson, entry)?;
+            ndjson.write_all(b"\n")?;
+            writeln!(markdown, "{}", markdown::folder_line(labels, entry))?;
+        }
+        ndjson.flush()?;
+        markdown.flush()?;
+        ndjson.get_ref().sync_all()?;
+        markdown.get_ref().sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = written {
+        let _ = fs::remove_file(&ndjson_temporary);
+        let _ = fs::remove_file(&markdown_temporary);
+        return Err(error);
     }
-    ndjson.flush()?;
-    markdown.flush()?;
-    ndjson.get_ref().sync_all()?;
-    markdown.get_ref().sync_all()?;
     sync_directory(directory)?;
-    fs::rename(&ndjson_temporary, directory.join("transcript.ndjson"))?;
-    fs::rename(&markdown_temporary, directory.join("transcript.md"))?;
+    if let Err(error) =
+        crate::durable::rename_atomic(&ndjson_temporary, &directory.join("transcript.ndjson"))
+            .and_then(|()| {
+                crate::durable::rename_atomic(&markdown_temporary, &directory.join("transcript.md"))
+            })
+    {
+        let _ = fs::remove_file(&ndjson_temporary);
+        let _ = fs::remove_file(&markdown_temporary);
+        return Err(error.into());
+    }
     sync_directory(directory)?;
     Ok(())
 }
@@ -1275,46 +1218,7 @@ fn rename_meeting_with(
     title: &str,
     descriptive_filenames: bool,
 ) -> Result<MeetingManifest> {
-    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
-    if title.is_empty() {
-        return Err(eyre!("The title is empty"));
-    }
-    let id = directory
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let mut manifest = read_manifest(directory)?;
-    let previous = display_title(&manifest);
-    manifest.title = title;
-    set_title_source(&mut manifest, TitleSource::User);
-    let next = display_title(&manifest);
-    let mut markdown_error = None;
-    let title_changed = previous != next;
-    let mut heading_updated = title_changed;
-    if heading_updated
-        && let Some(path) = manifest.export_path.clone().filter(|path| path.exists())
-        && let Err(error) =
-            notes::retitle_markdown_file(&path, &mut manifest.export_sha256, &previous, &next)
-    {
-        tracing::warn!(%error, meeting = id, "could not retitle meeting Markdown");
-        markdown_error = Some(error);
-        heading_updated = false;
-    }
-    // The notes writer applies its own title and renames the file; leaving
-    // the name alone here keeps it from racing that in-place rewrite. A
-    // failed heading update keeps the old name too, as notes do. The notes
-    // file follows the title independently, since it is Hex's own copy.
-    if heading_updated && !notes_in_progress(&manifest.id) {
-        export_name::rename_to_title(&mut manifest, &next, descriptive_filenames);
-    }
-    if title_changed && !notes_in_progress(&manifest.id) {
-        notes_file::refresh(&mut manifest);
-    }
-    write_manifest(directory, &manifest)?;
-    match markdown_error {
-        Some(error) => Err(error.wrap_err("Renamed, but the Markdown heading was not updated")),
-        None => Ok(manifest),
-    }
+    write::rename(directory, title, descriptive_filenames)
 }
 
 /// Debug CLI: transcribes a finished or interrupted meeting's WAV tracks
@@ -1378,20 +1282,12 @@ pub fn show(id: &str) -> Result<String> {
     }
     let manifest = read_manifest(&directory)?;
     let mut markdown = format!("# {}\n\n", manifest.title);
+    let labels = Labels::by_track(&manifest.speakers);
     for entry in transcript_entries_in(&directory)? {
-        markdown.push_str(&markdown_line(&entry));
+        markdown.push_str(&markdown::folder_line(labels, &entry));
         markdown.push('\n');
     }
     Ok(markdown)
-}
-
-fn markdown_line(entry: &TranscriptEntry) -> String {
-    format!(
-        "**{} {}**  {}",
-        format_duration(entry.start_ms),
-        entry.source.label(),
-        entry.text
-    )
 }
 
 /// Callers recover the final publication first; `show` does so before its
@@ -1437,7 +1333,7 @@ fn recover_final_publication(directory: &Path) -> Result<()> {
     let markdown = directory.join("transcript.md");
     let markdown_temporary = directory.join("transcript.md.tmp");
     if ndjson.exists() && !markdown.exists() && markdown_temporary.exists() {
-        fs::rename(markdown_temporary, markdown)?;
+        crate::durable::rename_atomic(&markdown_temporary, &markdown)?;
         sync_directory(directory)?;
     }
     Ok(())
@@ -1450,16 +1346,12 @@ fn read_manifest(directory: &Path) -> Result<MeetingManifest> {
 }
 
 fn write_manifest(directory: &Path, manifest: &MeetingManifest) -> Result<()> {
-    let temporary = directory.join("manifest.json.tmp");
-    let final_path = directory.join("manifest.json");
-    let mut file = BufWriter::new(File::create(&temporary)?);
-    set_owner_only(&temporary, false)?;
-    serde_json::to_writer_pretty(&mut file, manifest)?;
-    file.write_all(b"\n")?;
-    file.flush()?;
-    file.get_ref().sync_all()?;
-    fs::rename(&temporary, &final_path)?;
-    Ok(sync_directory(directory)?)
+    let mut data = serde_json::to_vec_pretty(manifest)?;
+    data.push(b'\n');
+    Ok(crate::durable::write_private(
+        &directory.join("manifest.json"),
+        &data,
+    )?)
 }
 
 pub fn format_duration(milliseconds: u64) -> String {

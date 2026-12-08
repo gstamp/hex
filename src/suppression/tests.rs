@@ -543,6 +543,16 @@ fn mouse_hotkeys() -> RuntimeHotkeys {
 }
 
 #[test]
+fn a_tap_macos_keeps_disabled_is_rebuilt_less_often_up_to_once_a_minute() {
+    // A tap rebuilt every health check piled up registrations (#2968).
+    let seconds: Vec<f64> = (0..7)
+        .map(|stuck| f64::from(disabled_retry_skips(stuck) + 1) * TAP_HEALTH_INTERVAL_SECONDS)
+        .collect();
+    assert_eq!(seconds, [5.0, 10.0, 20.0, 40.0, 60.0, 60.0, 60.0]);
+    assert_eq!(disabled_retry_skips(u32::MAX), MAX_DISABLED_RETRY_SKIPS);
+}
+
+#[test]
 fn mouse_events_reach_the_filtering_tap_only_while_a_mouse_shortcut_is_bound() {
     // Idle clicks and drags on a filtering tap broke dragging windows
     // between displays and Spaces (#1215).
@@ -1741,7 +1751,9 @@ fn arrow_function_metadata_does_not_block_the_next_option_hold() {
                 HotkeyAction::Discard(DiscardCause::ExtraModifier)
             ]
         );
-        assert!(matches!(hotkey.state, State::Dirty));
+        // The arrow's key-up carries SecondaryFn, but modifier changes say Fn
+        // is up, so it reads as the neutral keyboard.
+        assert!(matches!(hotkey.state, State::Idle { .. }));
         assert!(hotkey.held.keys_empty());
 
         let first = now + Duration::from_secs(1);
@@ -1758,6 +1770,101 @@ fn arrow_function_metadata_does_not_block_the_next_option_hold() {
             Some(HotkeyAction::Finish)
         );
     }
+}
+
+// Option-Down discarded by HID evidence, then a clean Option press 170 ms
+// later, before the stale-key poll could sample 100 ms of neutral keyboard.
+#[test]
+fn option_press_after_an_arrow_chord_starts_without_waiting_for_recovery() {
+    const DOWN_ARROW: u16 = 125;
+    let arrow_flags = 0x00a0_0100;
+    let now = capture_time();
+    let ms = |millis| now + Duration::from_millis(millis);
+    let arrow = |down, flags| InputEvent::Key {
+        code: DOWN_ARROW,
+        down,
+        flags,
+    };
+    for option_released_first in [true, false] {
+        let mut hotkey = test_hotkey(false, now);
+        hotkey.physical = PhysicalKeyboard {
+            flags: || 0,
+            key_down: |code| code == DOWN_ARROW,
+        };
+        assert_eq!(
+            hotkey.process(InputEvent::Flags(OPTION_KEY_MASK), ms(0)),
+            Some(HotkeyAction::Start)
+        );
+        assert_eq!(
+            hotkey.process(hid_key(DOWN_ARROW), ms(49)),
+            Some(HotkeyAction::Discard(DiscardCause::HidKey))
+        );
+        assert_eq!(
+            hotkey.process(arrow(true, arrow_flags | OPTION_KEY_MASK), ms(50)),
+            None
+        );
+        if option_released_first {
+            assert_eq!(hotkey.process(InputEvent::Flags(0x100), ms(120)), None);
+            // The arrow is still held: an Option press is still a chord.
+            assert_eq!(
+                hotkey.process(InputEvent::Flags(OPTION_KEY_MASK), ms(130)),
+                None
+            );
+            assert_eq!(hotkey.process(InputEvent::Flags(0x100), ms(140)), None);
+            assert_eq!(hotkey.process(arrow(false, arrow_flags), ms(150)), None);
+        } else {
+            assert_eq!(
+                hotkey.process(arrow(false, arrow_flags | OPTION_KEY_MASK), ms(120)),
+                None
+            );
+            assert_eq!(hotkey.process(InputEvent::Flags(0x100), ms(150)), None);
+        }
+        assert!(
+            matches!(hotkey.state, State::Idle { .. }),
+            "option_released_first={option_released_first}"
+        );
+        assert_eq!(
+            hotkey.process(InputEvent::Flags(OPTION_KEY_MASK), ms(320)),
+            Some(HotkeyAction::Start),
+            "option_released_first={option_released_first}"
+        );
+        assert_eq!(
+            hotkey.process(InputEvent::Flags(0x100), ms(1_000)),
+            Some(HotkeyAction::Finish)
+        );
+    }
+}
+
+#[test]
+fn an_arrow_key_up_is_no_neutral_keyboard_while_fn_is_held() {
+    let arrow_flags = 0x00a0_0100;
+    let now = capture_time();
+    let ms = |millis| now + Duration::from_millis(millis);
+    let mut hotkey = test_hotkey(false, now);
+    assert_eq!(
+        hotkey.process(InputEvent::Flags(OPTION_KEY_MASK), ms(0)),
+        Some(HotkeyAction::Start)
+    );
+    assert_eq!(
+        hotkey.process(
+            InputEvent::Flags(OPTION_KEY_MASK | FUNCTION_KEY_MASK),
+            ms(40)
+        ),
+        Some(HotkeyAction::Discard(DiscardCause::ExtraModifier))
+    );
+    assert_eq!(
+        hotkey.process(InputEvent::Flags(FUNCTION_KEY_MASK), ms(80)),
+        None
+    );
+    for (at, down) in [(100, true), (150, false)] {
+        let key = InputEvent::Key {
+            code: 125,
+            down,
+            flags: arrow_flags,
+        };
+        assert_eq!(hotkey.process(key, ms(at)), None);
+    }
+    assert!(matches!(hotkey.state, State::Dirty));
 }
 
 #[test]
@@ -4283,7 +4390,7 @@ fn hid_evidence_that_overtakes_its_press_prevents_the_capture() {
     );
 }
 
-// Kit's Studio, 2026-10-25: holds discarded ~20 ms after the press. Suspect:
+// Holds discarded ~20 ms after the press. Suspect:
 // the HID press of a key typed just before Option, delivered late in Mach
 // ticks, reads as a chord. The conversion and the guard keep it a hold.
 #[test]
@@ -5230,6 +5337,49 @@ fn tap_policy_claims_nothing_during_programmatic_and_combines_escape_with_cancel
 /// so the press cannot strand it: a held capture still finishes on release,
 /// and a locked one still finishes on the next press.
 #[test]
+fn the_meeting_shortcut_matches_only_when_installed_and_withdraws_a_provisional_hold() {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    struct Guard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            crate::app_settings::install_test_hotkeys(RuntimeHotkeys::default());
+        }
+    }
+    let _guard = Guard {
+        _lock: LOCK.lock().unwrap_or_else(|error| error.into_inner()),
+    };
+    let code = 46;
+    let now = capture_time();
+    let down = InputEvent::Key {
+        code,
+        down: true,
+        flags: OPTION_KEY_MASK | SHIFT_KEY_MASK,
+    };
+
+    // Uninstalled (lab off / unbound): never emits Meeting.
+    crate::app_settings::install_test_hotkeys(RuntimeHotkeys::default());
+    let mut off = test_hotkey(false, now);
+    assert_eq!(off.process(down, now), None);
+
+    // Installed: fires on key down even after Option started a provisional hold.
+    crate::app_settings::install_test_hotkeys(RuntimeHotkeys {
+        meeting: Some(RuntimeHotkey {
+            modifiers: crate::app_settings::modifiers_from_flags(OPTION_KEY_MASK | SHIFT_KEY_MASK),
+            key_code: Some(code),
+        }),
+        ..RuntimeHotkeys::default()
+    });
+    let mut on = test_hotkey(true, now);
+    assert_eq!(
+        on.process(down, now + Duration::from_millis(50)),
+        Some(HotkeyAction::Meeting)
+    );
+    assert!(!on.is_recording());
+}
+
+#[test]
 fn a_switch_press_never_strands_a_capture() {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     struct Guard {
@@ -5373,6 +5523,45 @@ fn escape_on_a_long_hands_free_capture_asks_first_with_confirm_long_cancels() {
     assert_eq!(
         hotkey.process(escape, now + Duration::from_millis(500)),
         Some(HotkeyAction::CancelShortcut)
+    );
+    assert!(!hotkey.is_recording());
+}
+
+#[test]
+fn lock_active_transitions_hold_to_locked_so_key_release_keeps_recording() {
+    let now = capture_time();
+    let mut hotkey = DictationHotkey::new(now, false, option_binding());
+    assert_eq!(
+        hotkey.process(InputEvent::Flags(OPTION_KEY_MASK), now),
+        Some(HotkeyAction::Start)
+    );
+    assert!(hotkey.is_holding());
+    assert!(!hotkey.is_locked());
+
+    // Clicking Lock on the HUD transitions active hold into Locked hands-free mode.
+    assert!(hotkey.lock_active());
+    assert!(hotkey.is_locked());
+    assert!(!hotkey.is_holding());
+    assert!(hotkey.is_recording());
+
+    // Lifting the finger off Option keeps recording.
+    assert_eq!(
+        hotkey.process(
+            InputEvent::Flags(NO_FLAGS),
+            now + Duration::from_millis(500)
+        ),
+        None
+    );
+    assert!(hotkey.is_locked());
+    assert!(hotkey.is_recording());
+
+    // A subsequent press of Option finishes the hands-free dictation normally.
+    assert_eq!(
+        hotkey.process(
+            InputEvent::Flags(OPTION_KEY_MASK),
+            now + Duration::from_millis(900),
+        ),
+        Some(HotkeyAction::Finish)
     );
     assert!(!hotkey.is_recording());
 }

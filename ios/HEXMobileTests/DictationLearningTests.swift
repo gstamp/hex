@@ -405,9 +405,11 @@ final class TypingJournalLearningTests: XCTestCase {
     func testLearnedFixesReachTheAppAndCanBeSwitchedOffOrDeleted() {
         let journal = TypingJournal(directory: directory, settings: settings)
         journal.recordDictation(fixResult())
+        journal.flush()
         XCTAssertTrue(TypingJournal.storedDictationCorrections(settings: settings, directory: directory).isEmpty)
         journal.recordDictation(fixResult())
         journal.recordDictation(DictationEditResult(outcome: .kept, wordCount: 3))
+        journal.flush()
 
         let expected = [DictationCorrection(heard: "cloud", meant: "Claude")]
         XCTAssertEqual(TypingJournal.storedDictationCorrections(settings: settings, directory: directory), expected)
@@ -438,7 +440,9 @@ final class TypingJournalLearningTests: XCTestCase {
         let app = TypingJournal(directory: directory, settings: settings)
         keyboard.recordDictation(fixResult())
         keyboard.recordDictation(fixResult())
+        keyboard.flush()
         app.record(.retyped, typed: "teh", final: "the")
+        app.flush()
         let stored = TypingJournal.load(from: directory.appendingPathComponent(TypingJournal.fileName))
         XCTAssertEqual(stored.dictationFixes.first?.count, 2, "the app's write keeps the keyboard's dictation fixes")
         XCTAssertEqual(stored.corrections.count, 1)
@@ -467,7 +471,7 @@ final class TypingJournalLearningTests: XCTestCase {
             correction(.undone, "Bob", "bpb"),
         ])
         XCTAssertEqual(learning.typos, ["thw": "the"], "completions, single fixes, and two-way typos aren't learned")
-        XCTAssertEqual(learning.rejected, ["kit"])
+        XCTAssertEqual(learning.rejected, ["kit", "bpb"])
     }
 
     /// TestFlight (build 142): Learn how I type listed "Sunda → Saturday" beside real fixes, a
@@ -511,6 +515,7 @@ final class TypingJournalLearningTests: XCTestCase {
         let wordsDefaults = UserDefaults(suiteName: suiteName + "-words")!
         defer { wordsDefaults.removePersistentDomain(forName: suiteName + "-words") }
         let engine = FullKeyboardEngine(
+            suggestionExecution: .immediate,
             target: target,
             autocorrect: AutocorrectEngine(checker: SystemTextChecker(), learnedWords: LearnedWordsStore(defaults: wordsDefaults))
         )
@@ -678,6 +683,37 @@ final class LiveDictationTests: XCTestCase {
             XCTAssertFalse(keys.subviews.contains { $0 is LiveDictationPreviewView })
             XCTAssertEqual(keys.plane.alpha, 1, "the keys stay and type")
         }
+    }
+
+    /// The split keyboard keeps the live words and the bar's ✕ and ✓ in one centred column
+    /// (`KeyboardLayout.liveColumn`), the words under the bar rather than at the screen's edge,
+    /// and the panel's height is the keys'.
+    @MainActor
+    func testTheLiveWordsKeepTheSplitKeyboardsColumn() throws {
+        let t0 = 10_000.0
+        let model = KeyboardViewModel()
+        let view = FullKeyboardView(model: model, target: FixtureTextTarget(text: ""))
+        view.engine.posture = .unfoldedWide
+        view.engine.windowInset = 75
+        view.frame = CGRect(x: 0, y: 0, width: 801, height: KeyboardLayout.height(for: .portrait, posture: .unfoldedWide))
+        view.layoutIfNeeded()
+        XCTAssertTrue(view.engine.layout.isSplit)
+        model.liveText.begin(showsPreview: true, typesIntoField: false)
+        model.configureFixture(
+            snapshot: KeyboardSnapshot(state: .recording, heartbeat: t0, expiresAt: t0 + 900, recordingStartedAt: t0 - 1, audioLevel: 0.4, jobID: "live"),
+            now: t0
+        )
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        view.layoutIfNeeded()
+        let words = try XCTUnwrap(view.subviews.lazy.compactMap { $0 as? LiveDictationPreviewView }.first)
+        XCTAssertEqual(words.textInsets.left, 104.5, accuracy: 0.5, "the column's edge and the bar's 4 pt")
+        XCTAssertEqual(words.textInsets.right, 104.5, accuracy: 0.5, "centred")
+        XCTAssertEqual(words.frame.height, view.engine.layout.metrics.keysArea, accuracy: 0.5, "the keys' height")
+        let panel = try XCTUnwrap(view.recordingPanel)
+        panel.layoutIfNeeded()
+        let done = try XCTUnwrap(panel.subviews.first { $0.accessibilityLabel == "Done" })
+        XCTAssertEqual(done.frame.maxX, 700.5, accuracy: 0.5, "the column's end, not the keyboard's")
+        XCTAssertEqual(words.frame.maxX, 801, accuracy: 0.5, "the panel still spans the keys")
     }
 
     @MainActor

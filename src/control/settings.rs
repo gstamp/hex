@@ -10,14 +10,16 @@ use crate::app_settings::{
     AppSettings, HotkeyBinding, HotkeyKey, HotkeySlot, MAX_EXTRA_DICTATION_SHORTCUTS,
 };
 
+mod access;
 #[cfg(test)]
 mod choice_tests;
 mod hotkeys;
 mod registry;
+mod tones;
 
 use hotkeys::check_shortcut;
 pub use hotkeys::{format_hotkey, parse_hotkey};
-use registry::{CAPTURE_KEYS, KEYS, Key, Kind, RETIRED, needs};
+use registry::{CAPTURE_KEYS, KEYS, Key, Kind, RETIRED};
 
 /// One setting as `hex settings get` reports it.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -30,7 +32,7 @@ pub struct SettingValue {
     pub choices: Vec<String>,
     pub writable: bool,
     pub about: String,
-    /// False where this OS's Hex lacks what the setting needs ([`needs`]):
+    /// False where this OS or build lacks what the setting needs:
     /// it is kept, but does nothing here and `set` refuses it.
     #[serde(default = "available")]
     pub available: bool,
@@ -46,46 +48,13 @@ pub fn unavailable(name: &str) -> Option<ControlError> {
 }
 
 fn unavailable_under(name: &str, policy: crate::policy::Policy) -> Option<ControlError> {
-    if let Some(lock) = policy.setting_lock(name) {
-        return Some(managed(name, lock));
-    }
-    if let Some(feature) = crate::labs::Feature::for_settings_key(name)
-        && !feature.shipped()
-    {
-        return Some(ControlError::new(
-            "unsupported",
-            format!("`{name}` belongs to a Labs feature that only dev builds have"),
-        ));
-    }
-    // A `labs.` key is only its feature's switch, so off its OS it does nothing.
-    if let Some(feature) = crate::labs::Feature::for_settings_key(name)
-        && (name.starts_with("labs.") || name == "capture.replay_hotkey")
-        && !feature.on_this_os()
-    {
-        return Some(ControlError::new(
-            "unsupported",
-            format!("`{name}` belongs to a Labs feature this OS doesn't have"),
-        ));
-    }
-    if name.starts_with("screenshots.") && !cfg!(target_os = "macos") {
-        return Some(ControlError::new(
-            "unsupported",
-            format!("`{name}` belongs to Labs › Screenshots, which only macOS has"),
-        ));
-    }
-    if name == "extra_dictation_hotkeys" && !cfg!(target_os = "macos") {
-        return Some(ControlError::new(
-            "unsupported",
-            format!("`{name}` belongs to Labs › More dictation shortcuts, which only macOS has"),
-        ));
-    }
-    let capability = needs(name).filter(|capability| !crate::rune_ui::capability(capability))?;
-    Some(ControlError::new(
-        "unsupported",
-        format!(
-            "`{name}` does nothing on this OS: it needs {capability}, which Hex has only elsewhere"
-        ),
-    ))
+    let environment = access::Environment {
+        policy,
+        ..access::Environment::current()
+    };
+    keys()
+        .find(|key| key.key == name)
+        .and_then(|key| access::check_write(key, &environment).err())
 }
 
 fn managed(name: &str, lock: crate::policy::Lock) -> ControlError {
@@ -192,6 +161,18 @@ fn unknown(name: &str) -> ControlError {
             "Settings search no longer needs a lab. Use Cmd+K (Ctrl+K off macOS) in the Hex window.",
         );
     }
+    if name == "labs.transcript_edits" {
+        return ControlError::new(
+            "unknown-setting",
+            "Select lines on finished meeting transcripts no longer needs a lab.",
+        );
+    }
+    if name == "labs.meeting_import" {
+        return ControlError::new(
+            "unknown-setting",
+            "Import audio… in Meetings on macOS no longer needs a lab.",
+        );
+    }
     if let Some((_, replacement)) = RETIRED.iter().find(|(retired, _)| *retired == name) {
         return ControlError::new(
             "unknown-setting",
@@ -214,6 +195,11 @@ fn unknown(name: &str) -> ControlError {
 }
 
 fn value_of(key: &Key, json: &Value) -> SettingValue {
+    describe(key, json, &access::Environment::current())
+}
+
+fn describe(key: &Key, json: &Value, environment: &access::Environment<'_>) -> SettingValue {
+    let access = access::setting_access(key, environment);
     let raw = json
         .pointer(&pointer(key.key))
         .cloned()
@@ -236,17 +222,18 @@ fn value_of(key: &Key, json: &Value) -> SettingValue {
             }
             _ => Vec::new(),
         },
-        writable: key.read_only.is_none()
-            && crate::policy::Policy::current()
-                .setting_lock(key.key)
-                .is_none(),
+        writable: access.writable,
         about: key.about.into(),
-        available: needs(key.key).is_none_or(crate::rune_ui::capability),
+        available: access.supported,
     }
 }
 
 fn pointer(key: &str) -> String {
-    format!("/{}", key.replace('.', "/"))
+    match key {
+        "capture.routing.agent_host" => "/capture/routing/agentHost".into(),
+        "capture.routing.agent_opencode" => "/capture/routing/agentOpencode".into(),
+        _ => format!("/{}", key.replace('.', "/")),
+    }
 }
 
 /// Validates `raw` for `name` against `settings` and returns the settings
@@ -278,6 +265,15 @@ pub fn apply(
         ));
     }
     let value = parse(key, raw, shortcuts)?;
+    if let Some(patch) = tones::TonePatch::single(name, &value) {
+        let mut candidate = settings.clone();
+        patch.resolve(settings)?.apply(&mut candidate);
+        return Ok(Change {
+            settings: candidate,
+            effects: Vec::new(),
+            message: format!("Set {name}"),
+        });
+    }
     let mut json = serde_json::to_value(settings)
         .map_err(|error| ControlError::new("internal", error.to_string()))?;
     // An unset optional setting is left out of the file, so give it a slot.
@@ -297,22 +293,12 @@ pub fn apply(
     let mut effects = Vec::new();
     let message = format!("Set {name}");
     match key.key {
-        "sound_effects" if candidate.sound_effects && candidate.sound_effect_volume <= 0.0 => {
-            candidate.sound_effect_volume = AppSettings::default().sound_effect_volume;
-        }
         "meetings.summaries"
             if candidate.meetings.summaries == crate::app_settings::MeetingSummaries::OpenCode
                 && crate::policy::Policy::current()
                     .locks(crate::policy::Lock::OpenCodeProcessing) =>
         {
             return Err(managed(name, crate::policy::Lock::OpenCodeProcessing));
-        }
-        "sound_effect_volume" => {
-            let volume = candidate.sound_effect_volume;
-            candidate.sound_effects = volume > 0.0;
-            if volume <= 0.0 {
-                candidate.sound_effect_volume = settings.sound_effect_volume;
-            }
         }
         "double_tap_lock" if !candidate.double_tap_lock => candidate.double_tap_only = false,
         "double_tap_only" if candidate.double_tap_only => {
@@ -458,24 +444,32 @@ pub fn apply_all(
     shortcuts: &ShortcutRules,
 ) -> Result<Change, ControlError> {
     let mut candidate = settings.clone();
+    tones::TonePatch::parse(values, shortcuts)?
+        .resolve(settings)?
+        .apply(&mut candidate);
     let model = values.get("transcription.model");
     let language = values.get("transcription.language");
-    if model.is_some() || language.is_some() {
-        let text = |name: &str, value: Option<&Value>| match value {
-            None => Ok(None),
-            Some(Value::String(text)) => Ok(Some(text.clone())),
-            Some(_) => Err(invalid(name, "expected text")),
-        };
-        let model = text("transcription.model", model)?
-            .unwrap_or_else(|| candidate.transcription.model.as_str().to_owned());
-        let language = text("transcription.language", language)?;
-        candidate.transcription = super::model_selection(&candidate, &model, language.as_deref())?;
-    }
     let mut pending = Vec::new();
+    if model.is_some() || language.is_some() {
+        for (name, value) in [
+            ("transcription.model", model),
+            ("transcription.language", language),
+        ] {
+            if value.is_some_and(|value| !value.is_string()) {
+                return Err(invalid(name, "expected text"));
+            }
+        }
+        // Chosen first, and again after the rest if a lab it needs turns on
+        // in this payload (Parakeet Ultra, Smaller model files).
+        pending.push((MODEL_SELECTION, String::new()));
+    }
     for (name, value) in values {
         if matches!(
             name.as_str(),
-            "transcription.model" | "transcription.language"
+            "transcription.model"
+                | "transcription.language"
+                | "sound_effects"
+                | "sound_effect_volume"
         ) {
             continue;
         }
@@ -506,7 +500,12 @@ pub fn apply_all(
         let mut failed = Vec::new();
         let mut first_error = None;
         for (name, raw) in pending.drain(..) {
-            match apply(&candidate, name, &raw, shortcuts) {
+            let applied = if name == MODEL_SELECTION {
+                select_model(&candidate, model, language)
+            } else {
+                apply(&candidate, name, &raw, shortcuts)
+            };
+            match applied {
                 Ok(change) => {
                     candidate = change.settings;
                     effects.extend(change.effects);
@@ -528,6 +527,30 @@ pub fn apply_all(
         settings: candidate,
         effects,
         message: format!("Applied {} settings", values.len()),
+    })
+}
+
+/// `apply_all`'s pending entry for `transcription.model` and
+/// `transcription.language`, which select a model together.
+const MODEL_SELECTION: &str = "transcription.model";
+
+/// `candidate` with the model and language `apply_all` was given selected,
+/// against the Labs `candidate` turns on.
+fn select_model(
+    candidate: &AppSettings,
+    model: Option<&Value>,
+    language: Option<&Value>,
+) -> Result<Change, ControlError> {
+    let model = model
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| candidate.transcription.model.as_str());
+    let language = language.and_then(Value::as_str);
+    let mut settings = candidate.clone();
+    settings.transcription = super::model_selection_in(candidate, model, language)?;
+    Ok(Change {
+        settings,
+        effects: Vec::new(),
+        message: String::new(),
     })
 }
 
@@ -597,6 +620,23 @@ fn parse(key: &Key, raw: &str, shortcuts: &ShortcutRules) -> Result<Value, Contr
                 _ => Value::String((*choice).into()),
             })
         }
+        #[cfg(hex_capture)]
+        Kind::Text
+            if matches!(
+                name,
+                "capture.routing.agent_host" | "capture.routing.agent_opencode"
+            ) =>
+        {
+            if trimmed.starts_with('-') || !scrawl_capture::config::safe_word(trimmed) {
+                let what = if name == "capture.routing.agent_host" {
+                    "expected an SSH host name or user@host"
+                } else {
+                    "expected a command name or path"
+                };
+                return Err(invalid(name, what));
+            }
+            Ok(Value::String(trimmed.into()))
+        }
         Kind::Text => Ok(Value::String(raw.into())),
         Kind::Path => {
             let path = match trimmed.strip_prefix("~/") {
@@ -609,6 +649,17 @@ fn parse(key: &Key, raw: &str, shortcuts: &ShortcutRules) -> Result<Value, Contr
                 return Err(invalid(name, "expected an absolute path"));
             }
             Ok(Value::String(path.to_string_lossy().into_owned()))
+        }
+        Kind::Json if name == "labs.meeting_radar_terms" => {
+            let terms = if trimmed.starts_with('[') {
+                let parsed: Vec<String> = serde_json::from_str(trimmed)
+                    .map_err(|error| invalid(name, &error.to_string()))?;
+                crate::meeting::radar::normalize_terms(&parsed)
+            } else {
+                crate::meeting::radar::parse_terms_input(trimmed)
+            };
+            serde_json::to_value(terms)
+                .map_err(|error| ControlError::new("internal", error.to_string()))
         }
         Kind::Json => serde_json::from_str(raw).map_err(|error| invalid(name, &error.to_string())),
         Kind::Shortcut(_) => {
@@ -1279,6 +1330,44 @@ mod tests {
     }
 
     #[test]
+    fn meeting_shortcut_cli_sets_clears_and_refuses_modifier_only_bindings() {
+        let settings = AppSettings::default();
+        assert_eq!(
+            get(&settings, "meetings.hotkey").unwrap()[0].value,
+            Value::Null
+        );
+        let enabled = apply(&settings, "labs.meeting_shortcut", "on", &rules())
+            .unwrap()
+            .settings;
+        assert!(enabled.labs.meeting_shortcut);
+        let bound = apply(&enabled, "meetings.hotkey", "ctrl+shift+m", &rules())
+            .unwrap()
+            .settings;
+        assert!(
+            bound
+                .meetings
+                .hotkey
+                .as_ref()
+                .is_some_and(|b| b.key.is_some())
+        );
+        let cleared = apply(&bound, "meetings.hotkey", "none", &rules())
+            .unwrap()
+            .settings;
+        assert_eq!(cleared.meetings.hotkey, None);
+        let host_rules = ShortcutRules {
+            rule: crate::rune_ui::shortcut_rules().rule,
+            ..rules()
+        };
+        assert_eq!(
+            apply(&enabled, "meetings.hotkey", "ctrl+shift", &host_rules)
+                .unwrap_err()
+                .code,
+            "invalid-value",
+            "modifier-only meeting shortcut is refused"
+        );
+    }
+
+    #[test]
     fn settings_read_by_key_and_prefix() {
         let settings = AppSettings::default();
         let all = list(&settings);
@@ -1517,6 +1606,49 @@ mod tests {
             assert_eq!(off.settings.dictation_hotkey, HotkeyBinding::default());
         } else {
             assert!(change.is_err(), "only Linux has the toggle");
+        }
+    }
+
+    #[test]
+    fn caps_lock_alone_needs_no_lab_on_windows_but_navigation_still_does() {
+        let rules = ShortcutRules {
+            key_named: |name| Ok(HotkeyKey::named(name)),
+            rule: |_, _| Ok(()),
+        };
+        let settings = AppSettings::default();
+        assert!(!settings.labs.standalone_special_keys);
+        for name in ["capslock", "caps_lock", "Caps Lock"] {
+            let result = apply(&settings, "dictation_hotkey", name, &rules);
+            if cfg!(target_os = "windows") {
+                let saved = result.unwrap().settings;
+                assert_eq!(format_hotkey(&saved.dictation_hotkey), "capslock");
+                let on = apply(&saved, "labs.standalone_special_keys", "on", &rules)
+                    .unwrap()
+                    .settings;
+                let off = apply(&on, "labs.standalone_special_keys", "off", &rules)
+                    .unwrap()
+                    .settings;
+                assert_eq!(off.dictation_hotkey, saved.dictation_hotkey);
+            } else {
+                assert_eq!(result.unwrap_err().code, "invalid-value");
+            }
+        }
+        for name in ["insert", "home", "end", "pageup", "pagedown"] {
+            let error = apply(&settings, "dictation_hotkey", name, &rules).unwrap_err();
+            assert_eq!(error.code, "invalid-value", "{name}");
+            if cfg!(target_os = "windows") {
+                assert!(error.message.contains("Special keys alone"), "{name}");
+                let on = apply(&settings, "labs.standalone_special_keys", "on", &rules)
+                    .unwrap()
+                    .settings;
+                let saved = apply(&on, "dictation_hotkey", name, &rules)
+                    .unwrap()
+                    .settings;
+                let off = apply(&saved, "labs.standalone_special_keys", "off", &rules)
+                    .unwrap()
+                    .settings;
+                assert_eq!(off.dictation_hotkey, HotkeyBinding::default(), "{name}");
+            }
         }
     }
 
@@ -1891,6 +2023,48 @@ mod tests {
     }
 
     #[test]
+    fn meeting_radar_terms_accepts_json_or_comma_list_and_normalizes() {
+        let change = apply(
+            &AppSettings::default(),
+            "labs.meeting_radar_terms",
+            r#"[" Alex ", "Phoenix", "alex"]"#,
+            &rules(),
+        )
+        .unwrap();
+        assert_eq!(
+            change.settings.labs.meeting_radar_terms,
+            vec!["Alex", "Phoenix"]
+        );
+
+        let change = apply(
+            &change.settings,
+            "labs.meeting_radar_terms",
+            "Sam,  Phoenix , sam",
+            &rules(),
+        )
+        .unwrap();
+        assert_eq!(
+            change.settings.labs.meeting_radar_terms,
+            vec!["Sam", "Phoenix"]
+        );
+        assert_eq!(
+            get(&change.settings, "labs.meeting_radar_terms").unwrap()[0].value,
+            serde_json::json!(["Sam", "Phoenix"])
+        );
+        assert_eq!(
+            apply(
+                &change.settings,
+                "labs.meeting_radar_terms",
+                "[123]",
+                &rules()
+            )
+            .unwrap_err()
+            .code,
+            "invalid-value"
+        );
+    }
+
+    #[test]
     fn a_bare_left_click_is_refused_but_other_mouse_buttons_are_not() {
         let named: fn(&str) -> Result<HotkeyKey, String> = |name| Ok(HotkeyKey::named(name));
         assert!(parse_hotkey("mouse1", named).is_err());
@@ -1986,6 +2160,110 @@ mod tests {
             r#"{"transcription.model": "no_such_model"}"#,
         ] {
             assert!(apply_all(&settings, &values(refused), &rules()).is_err());
+        }
+
+        // A model's lab turns on in the same payload that chooses it, in
+        // either order, whatever this process's own switches say.
+        let ultra = r#"{"transcription.model": "parakeet_ultra"}"#;
+        assert_eq!(
+            apply_all(&settings, &values(ultra), &rules())
+                .unwrap_err()
+                .code,
+            "model-unavailable"
+        );
+        let change = apply_all(
+            &settings,
+            &values(r#"{"transcription.model": "parakeet_ultra", "labs.parakeet_ultra": true}"#),
+            &rules(),
+        )
+        .unwrap();
+        assert!(change.settings.labs.parakeet_ultra);
+        assert_eq!(
+            change.settings.transcription.model.as_str(),
+            "parakeet_ultra"
+        );
+        // Leaving Parakeet Ultra and turning its lab off also go together.
+        let change = apply_all(
+            &change.settings,
+            &values(r#"{"transcription.model": "parakeet_v3", "labs.parakeet_ultra": false}"#),
+            &rules(),
+        )
+        .unwrap();
+        assert!(!change.settings.labs.parakeet_ultra);
+        assert_eq!(change.settings.transcription.model.as_str(), "parakeet_v3");
+    }
+
+    #[cfg(hex_capture)]
+    #[test]
+    fn capture_routing_agent_host_and_opencode_read_write_and_save_compatibly() {
+        let base = AppSettings::default();
+        assert_eq!(
+            get(&base, "capture.routing.agent_host").unwrap()[0].value,
+            Value::Null
+        );
+        assert_eq!(
+            get(&base, "capture.routing.agent_opencode").unwrap()[0].value,
+            Value::Null
+        );
+
+        let updated = apply(
+            &base,
+            "capture.routing.agent_host",
+            "  user@devbox.example  ",
+            &rules(),
+        )
+        .unwrap()
+        .settings;
+        let updated = apply(
+            &updated,
+            "capture.routing.agent_opencode",
+            "~/bin/opencode",
+            &rules(),
+        )
+        .unwrap()
+        .settings;
+
+        assert_eq!(
+            updated.capture.routing.config().agent_host(),
+            Some("user@devbox.example")
+        );
+        assert_eq!(
+            updated.capture.routing.config().configured_agent_opencode(),
+            Some("~/bin/opencode")
+        );
+        assert_eq!(
+            get(&updated, "capture.routing.agent_host").unwrap()[0].value,
+            Value::String("user@devbox.example".into())
+        );
+        assert_eq!(
+            get(&updated, "capture.routing.agent_opencode").unwrap()[0].value,
+            Value::String("~/bin/opencode".into())
+        );
+
+        // Saved JSON preserves camelCase keys inside capture.routing.
+        let saved = serde_json::to_value(&updated).unwrap();
+        assert_eq!(
+            saved.pointer("/capture/routing/agentHost"),
+            Some(&Value::String("user@devbox.example".into()))
+        );
+        assert_eq!(
+            saved.pointer("/capture/routing/agentOpencode"),
+            Some(&Value::String("~/bin/opencode".into()))
+        );
+
+        // Clearing with `none` restores None; invalid values are rejected.
+        let cleared = apply(&updated, "capture.routing.agent_host", "none", &rules())
+            .unwrap()
+            .settings;
+        assert_eq!(cleared.capture.routing.config().agent_host, None);
+        for bad in ["-oProxyCommand=id", "bad host", "host;id"] {
+            assert_eq!(
+                apply(&base, "capture.routing.agent_host", bad, &rules())
+                    .unwrap_err()
+                    .code,
+                "invalid-value",
+                "{bad}"
+            );
         }
     }
 }

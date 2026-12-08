@@ -130,8 +130,11 @@ fn dock(shown: bool, on: Option<u32>) {
 /// Closes the toolbar (or cancels an in-flight open). Safe from any thread.
 pub(super) fn close() {
     super::toolbar_level::stop();
-    dock(false, None);
-    if super::front().close_toolbar() == ToolbarClose::ClosedShown
+    let closed = super::front().close_toolbar();
+    if closed != ToolbarClose::NotOpen {
+        dock(false, None);
+    }
+    if closed == ToolbarClose::ClosedShown
         && let Some(overlay) = OVERLAY.get()
     {
         overlay.hide();
@@ -203,10 +206,10 @@ fn act(toolbar: &Toolbar, action: ToolbarAction) {
 fn start(kind: RecordKind, at: Option<[f64; 2]>) {
     match kind {
         RecordKind::Area => {
-            super::open_as(true, false);
+            super::open_as_verified(true, false, true);
         }
         RecordKind::Window => {
-            super::open_as(true, true);
+            super::open_as_verified(true, true, true);
         }
         RecordKind::Screen => {
             let at = at
@@ -224,7 +227,7 @@ fn start(kind: RecordKind, at: Option<[f64; 2]>) {
 }
 
 /// The input devices a recording can open, less Hex Microphone.
-fn microphones() -> Vec<String> {
+pub(super) fn microphones() -> Vec<String> {
     match crate::audio::input_devices() {
         Ok(devices) => devices
             .names

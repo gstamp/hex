@@ -13,6 +13,9 @@ use rodio::cpal::BufferSize;
 use rodio::{DeviceSinkBuilder, MixerDeviceSink, Source};
 use serde::{Deserialize, Serialize};
 
+pub(crate) use crate::audio::audio_output_disabled;
+
+mod audible;
 mod imessage;
 
 /// Auditionable key-sound styles for the onboarding typing demo.
@@ -23,43 +26,17 @@ pub enum KeySoundStyle {
     #[default]
     Clack,
     /// Dry, crisp 13 ms Apple Taptic-style micro-pulse.
+    #[cfg_attr(not(test), allow(dead_code))]
     Taptic,
     /// Whisper-quiet 28 ms felt-damped Magic Keyboard tap.
+    #[cfg_attr(not(test), allow(dead_code))]
     Felt,
     /// Rounded 22 ms low-pitch warm droplet.
+    #[cfg_attr(not(test), allow(dead_code))]
     Soft,
     /// Silent typing (only Hex's dictation tones play).
+    #[cfg_attr(not(test), allow(dead_code))]
     Silent,
-}
-
-impl KeySoundStyle {
-    pub const ALL: [Self; 5] = [
-        Self::Clack,
-        Self::Taptic,
-        Self::Felt,
-        Self::Soft,
-        Self::Silent,
-    ];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Clack => "Mechanical clack",
-            Self::Taptic => "Taptic tick",
-            Self::Felt => "Muted felt",
-            Self::Soft => "Soft warm",
-            Self::Silent => "Silent typing",
-        }
-    }
-
-    pub fn next(self) -> Self {
-        match self {
-            Self::Clack => Self::Taptic,
-            Self::Taptic => Self::Felt,
-            Self::Felt => Self::Soft,
-            Self::Soft => Self::Silent,
-            Self::Silent => Self::Clack,
-        }
-    }
 }
 
 /// A Messages tapback.
@@ -195,6 +172,7 @@ enum Request {
     ProvisionalStart,
     RetractStart,
     Prepare,
+    Refresh,
 }
 
 static DICTATION_PLAYER: OnceLock<SyncSender<Request>> = OnceLock::new();
@@ -205,10 +183,17 @@ static VOLUME: AtomicU32 = AtomicU32::new(DEFAULT_VOLUME.to_bits());
 
 pub fn set_enabled(enabled: bool) {
     ENABLED.store(enabled, Ordering::Relaxed);
+    if !enabled {
+        enqueue(DICTATION_PLAYER.get(), Request::Refresh);
+    }
 }
 
 pub fn set_volume(volume: f32) {
-    VOLUME.store(volume.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    let clamped = volume.clamp(0.0, 1.0);
+    VOLUME.store(clamped.to_bits(), Ordering::Relaxed);
+    if clamped == 0.0 {
+        enqueue(DICTATION_PLAYER.get(), Request::Refresh);
+    }
 }
 
 fn volume() -> f32 {
@@ -329,6 +314,16 @@ impl<S> FeedbackOutput<S> {
         }
     }
 
+    /// When an open output should be checked for idle release; `None` once
+    /// no output stream is held, so the worker can sleep until the next tone.
+    fn idle_deadline(&self, now: Instant) -> Option<Instant> {
+        self.sink.as_ref()?;
+        Some(
+            self.playing_until
+                .map_or(now, |until| until + IDLE_RELEASE_GRACE),
+        )
+    }
+
     /// Releases the device when sounds are off or nothing has played within the
     /// idle grace. A released device reopens immediately for the next tone.
     fn release_when_idle(&mut self, enabled: bool, now: Instant) {
@@ -371,7 +366,7 @@ fn publish_player(
 }
 
 pub fn preload() -> Result<()> {
-    if DICTATION_PLAYER.get().is_some() {
+    if audio_output_disabled() || DICTATION_PLAYER.get().is_some() {
         return Ok(());
     }
     if LOADER_STARTED.swap(true, Ordering::AcqRel) {
@@ -399,12 +394,18 @@ pub fn preload() -> Result<()> {
             let mut start_tone = ProvisionalStart::default();
             let mut audition = Auditioning::default();
             loop {
-                let timeout = start_tone.wait(Instant::now(), OBSERVATION_INTERVAL);
-                let request = match receiver.recv_timeout(timeout) {
-                    Ok(request) => Some(request),
-                    Err(mpsc::RecvTimeoutError::Timeout) => None,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                };
+                let request =
+                    match next_feedback_wait(Instant::now(), &start_tone, &output, &audition) {
+                        Some(timeout) => match receiver.recv_timeout(timeout) {
+                            Ok(request) => Some(request),
+                            Err(mpsc::RecvTimeoutError::Timeout) => None,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        },
+                        None => match receiver.recv() {
+                            Ok(request) => Some(request),
+                            Err(mpsc::RecvError) => break,
+                        },
+                    };
                 let received_at = Instant::now();
                 let timed_out = request.is_none();
                 let level = feedback_volume();
@@ -447,7 +448,7 @@ pub fn preload() -> Result<()> {
                         output.prepare(received_at);
                         None
                     }
-                    None => None,
+                    Some(Request::Refresh) | None => None,
                 };
                 if let Some((tone, percent)) = tone {
                     if let Some(sound) = sounds.get(sound_set(), tone) {
@@ -572,10 +573,13 @@ pub fn play_at(tone: Tone, percent: u8) {
         }
         _ => {}
     }
+    if audio_output_disabled() {
+        return;
+    }
     match tone {
         #[cfg(target_os = "macos")]
         Tone::Error if !sound_set().has_own_error() => play_system_sound(tone),
-        _ => enqueue(DICTATION_PLAYER.get(), Request::Play(tone, percent)),
+        _ => dispatch(Request::Play(tone, percent)),
     }
 }
 
@@ -598,19 +602,40 @@ pub enum SoundSet {
     Analog = 5,
     /// The team vote's winner (2026-10): one mechanical key's thock.
     Thock = 6,
+    /// Soft tone's rising start and a stop an octave under Soft tone's,
+    /// with Classic's cancel and error and no done sound. Listed and played
+    /// only while Labs › Rise and fall sounds is on; Classic plays instead.
+    RiseAndFall = 7,
 }
 
 impl SoundSet {
     /// In picker order, not the numeric order used by the playback worker.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Classic,
         Self::Signature,
         Self::Click,
         Self::Soft,
+        Self::RiseAndFall,
         Self::Wood,
         Self::Analog,
         Self::Thock,
     ];
+
+    /// Whether the sound picker lists it and dictation plays it: every set
+    /// but Rise and fall, which needs Labs › Rise and fall sounds.
+    pub fn available(self, rise_and_fall: bool) -> bool {
+        self != Self::RiseAndFall || rise_and_fall
+    }
+
+    /// The set that plays for a saved choice: Classic while the saved set
+    /// isn't available, keeping the choice for when it is.
+    pub fn playing(self, rise_and_fall: bool) -> Self {
+        if self.available(rise_and_fall) {
+            self
+        } else {
+            Self::Classic
+        }
+    }
 
     /// The English name Settings shows, translated where it is shown.
     pub fn name(self) -> &'static str {
@@ -622,6 +647,7 @@ impl SoundSet {
             Self::Wood => "Wood",
             Self::Analog => "Warm synth",
             Self::Thock => "Thock",
+            Self::RiseAndFall => "Rise and fall",
         }
     }
 
@@ -635,11 +661,12 @@ impl SoundSet {
             Self::Wood => "Soft marimba and hollow wood blocks",
             Self::Analog => "A mellow analogue synth",
             Self::Thock => "A deep, creamy keyboard key",
+            Self::RiseAndFall => "A rising start and a lower, falling stop",
         }
     }
 
-    /// Whether the set plays a sound for `cue`. Classic and Thock have no done
-    /// sound.
+    /// Whether the set plays a sound for `cue`. Classic, Thock and Rise and
+    /// fall have no done sound.
     #[cfg(test)]
     pub fn has(self, cue: Cue) -> bool {
         cue != Cue::Done || BUNDLED_SETS[self as usize].done.is_some()
@@ -704,14 +731,21 @@ pub fn set_sound_set(set: SoundSet) {
     SOUND_SET.store(set as u8, Ordering::Relaxed);
 }
 
+/// The saved set, or Classic while Labs › Rise and fall sounds is off and
+/// it saved Rise and fall.
 fn sound_set() -> SoundSet {
-    SoundSet::decode(SOUND_SET.load(Ordering::Relaxed))
+    SoundSet::decode(SOUND_SET.load(Ordering::Relaxed)).playing(crate::labs::rise_and_fall_sounds())
 }
 
-/// How long the current set's stop sound lasts, or zero while sounds are
-/// off. A dictation's release tail must not take it for speech.
+/// How long the current set's stop sound stays audible, or zero while sounds
+/// are off. A dictation's release tail must not take it for speech. Classic's
+/// file runs 428 ms, but its click is under -40 dBFS after about 100 ms;
+/// counting the silent decay kept a release tail from ever growing.
 pub fn stop_tone_length() -> Duration {
-    tone_length(BUNDLED_SETS[sound_set() as usize].stop)
+    if !sounds_enabled() {
+        return Duration::ZERO;
+    }
+    audible::length(BUNDLED_SETS[sound_set() as usize].stop)
 }
 
 /// How long the current set's start sound lasts, or zero while sounds are
@@ -737,12 +771,12 @@ fn tone_length(sound: &[u8]) -> Duration {
 /// Plays `what` of `set` in the picker, at the usual level or the default
 /// while feedback is off. It ends the audition still sounding, if any.
 pub fn audition(set: SoundSet, what: Audition) {
-    enqueue(DICTATION_PLAYER.get(), Request::Audition(set, what));
+    dispatch(Request::Audition(set, what));
 }
 
 /// Ends the audition still sounding, fading it out over [`RETRACT_FADE`].
 pub fn stop_audition() {
-    enqueue(DICTATION_PLAYER.get(), Request::StopAudition);
+    dispatch(Request::StopAudition);
 }
 
 /// The worker's view of the audition sounding, if any.
@@ -776,6 +810,10 @@ impl Auditioning {
         }
     }
 
+    fn release_deadline(&self) -> Option<Instant> {
+        self.while_off_until
+    }
+
     fn keep_output(&mut self, enabled: bool, now: Instant) -> bool {
         if enabled {
             self.while_off_until = None;
@@ -799,18 +837,6 @@ impl Auditioning {
             stopped.store(true, Ordering::Release);
         }
     }
-}
-
-/// One set's bundled files, in `resources/audio/sounds/<set>/`. A missing
-/// done tone stays silent, a missing error (macOS only) plays Basso, and a missing
-/// success plays the set's own stop sound.
-struct BundledSet {
-    start: &'static [u8],
-    stop: &'static [u8],
-    cancel: &'static [u8],
-    done: Option<&'static [u8]>,
-    error: Option<&'static [u8]>,
-    success: Option<&'static [u8]>,
 }
 
 macro_rules! bundled_sound {
@@ -841,61 +867,8 @@ macro_rules! synthesized_set {
     };
 }
 
-/// Indexed by the stable `SoundSet` discriminant, not its picker position.
-const BUNDLED_SETS: [BundledSet; 7] = [
-    synthesized_set!("signature"),
-    BundledSet {
-        start: bundled_sound!("classic", "start"),
-        stop: bundled_sound!("classic", "stop"),
-        cancel: bundled_sound!("classic", "cancel"),
-        done: None,
-        // macOS plays Basso; elsewhere Classic borrows Signature's error.
-        error: if cfg!(target_os = "macos") {
-            None
-        } else {
-            Some(bundled_sound!("signature", "error"))
-        },
-        success: None,
-    },
-    synthesized_set!("click"),
-    synthesized_set!("soft"),
-    synthesized_set!("wood"),
-    synthesized_set!("analog"),
-    // No done sound: the stop already says it (Kit, 2026-10-30).
-    BundledSet {
-        start: bundled_sound!("thock", "start"),
-        stop: bundled_sound!("thock", "stop"),
-        cancel: bundled_sound!("thock", "cancel"),
-        done: None,
-        error: Some(bundled_sound!("thock", "error")),
-        success: Some(bundled_sound!("thock", "success")),
-    },
-];
-
-/// One set, decoded.
-struct SetSounds {
-    start: SamplesBuffer,
-    stop: SamplesBuffer,
-    cancel: SamplesBuffer,
-    done: Option<SamplesBuffer>,
-    /// Played for failures; `None` plays macOS Basso.
-    error: Option<SamplesBuffer>,
-    success: Option<SamplesBuffer>,
-}
-
-impl SetSounds {
-    fn load(bundled: &BundledSet) -> Result<Self> {
-        let optional = |bytes: Option<&'static [u8]>| bytes.map(decode_wav).transpose();
-        Ok(Self {
-            start: decode_wav(bundled.start)?,
-            stop: decode_wav(bundled.stop)?,
-            cancel: decode_wav(bundled.cancel)?,
-            done: optional(bundled.done)?,
-            error: optional(bundled.error)?,
-            success: optional(bundled.success)?,
-        })
-    }
-}
+mod sets;
+use sets::{BUNDLED_SETS, SetSounds};
 
 mod onboarding;
 use onboarding::OnboardingSounds;
@@ -1000,20 +973,28 @@ impl CaptureSounds {
 /// first, so modifiers pressed together for another shortcut stay silent.
 pub fn play_provisional_start() {
     if sounds_enabled() {
-        enqueue(DICTATION_PLAYER.get(), Request::ProvisionalStart);
+        dispatch(Request::ProvisionalStart);
     }
 }
 
 /// Withdraws a provisional start tone: drops it before it sounds, or fades it
 /// out over [`RETRACT_FADE`]. Has no effect on a tone that already finished.
 pub fn retract_start() {
-    enqueue(DICTATION_PLAYER.get(), Request::RetractStart);
+    dispatch(Request::RetractStart);
 }
 
 /// Opens the output ahead of a tone expected soon, without playing anything.
+/// macOS never warms it: a cold press waits for the microphone first (#3127).
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn prepare() {
     if sounds_enabled() {
-        enqueue(DICTATION_PLAYER.get(), Request::Prepare);
+        dispatch(Request::Prepare);
+    }
+}
+
+fn dispatch(request: Request) {
+    if !audio_output_disabled() {
+        enqueue(DICTATION_PLAYER.get(), request);
     }
 }
 
@@ -1029,6 +1010,7 @@ fn enqueue(player: Option<&SyncSender<Request>>, request: Request) {
 pub(crate) const CHORD_GRACE: Duration = Duration::from_millis(40);
 /// How quickly a retracted start tone fades out instead of clicking off.
 const RETRACT_FADE: Duration = Duration::from_millis(20);
+#[cfg(test)]
 const OBSERVATION_INTERVAL: Duration = Duration::from_millis(250);
 /// The output buffer, about 10 ms at 48 kHz. Rodio's default 50 ms buffer adds
 /// that much again to every tone.
@@ -1042,13 +1024,40 @@ struct ProvisionalStart {
     sounding: Option<Arc<AtomicBool>>,
 }
 
+/// Earliest wait before the feedback worker needs to wake on its own.
+/// Returns `None` when no provisional tone, audition, or open audio stream is
+/// active, so the thread blocks in `recv()` with zero idle wakeups.
+fn next_feedback_wait<S>(
+    now: Instant,
+    start_tone: &ProvisionalStart,
+    output: &FeedbackOutput<S>,
+    audition: &Auditioning,
+) -> Option<Duration> {
+    let earliest = [
+        start_tone.due(),
+        output.idle_deadline(now),
+        audition.release_deadline(),
+    ]
+    .into_iter()
+    .flatten()
+    .min()?;
+    Some(earliest.saturating_duration_since(now))
+}
+
 impl ProvisionalStart {
     fn request(&mut self, at: Instant) {
         self.retract();
         self.due = Some(at + CHORD_GRACE);
     }
 
-    /// How long the worker may block before the pending tone is due.
+    /// Earliest deadline at which the worker must wake for a pending tone,
+    /// audition release, or open output idle grace; `None` at rest so the
+    /// thread blocks with zero wakeups.
+    fn due(&self) -> Option<Instant> {
+        self.due
+    }
+
+    #[cfg(test)]
     fn wait(&self, now: Instant, observation: Duration) -> Duration {
         self.due
             .map_or(observation, |due| due.saturating_duration_since(now))
@@ -1167,13 +1176,20 @@ fn fatal_error_callback(
     }
 }
 
+fn open_output() -> Result<Opened<MixerDeviceSink>> {
+    if audio_output_disabled() {
+        return Err(eyre!("audio output is disabled"));
+    }
+    open_output_device()
+}
+
 /// Tones open the resolved default output or another listed output, never
 /// cpal's default handle: the handle's default-device monitor leaves Windows
 /// thread-pool threads STA, which later fails every default-handle activation
 /// in the process (`audio::default_endpoint`), including during the Bluetooth
 /// churn that opens this path.
 #[cfg(target_os = "windows")]
-fn open_output() -> Result<Opened<MixerDeviceSink>> {
+fn open_output_device() -> Result<Opened<MixerDeviceSink>> {
     let mut last_error = eyre!("no audio output device is available");
     for device in crate::audio::default_output_candidates() {
         // A fresh flag per attempt keeps a late error from a failed open from
@@ -1212,7 +1228,7 @@ fn open_listed_output(
 }
 
 #[cfg(not(target_os = "windows"))]
-fn open_output() -> Result<Opened<MixerDeviceSink>> {
+fn open_output_device() -> Result<Opened<MixerDeviceSink>> {
     let failed = Arc::new(AtomicBool::new(false));
     let mut opened = DeviceSinkBuilder::from_default_device()
         .and_then(|builder| {
@@ -1261,6 +1277,9 @@ const fn output_waits_for_microphone() -> bool {
 impl FeedbackOutput<MixerDeviceSink> {
     /// Opens the output and starts its idle grace without playing anything.
     fn prepare(&mut self, now: Instant) {
+        if audio_output_disabled() {
+            return;
+        }
         let opening = Instant::now();
         self.drop_failed(now);
         let cold = self.sink.is_none();
@@ -1307,6 +1326,9 @@ impl FeedbackOutput<MixerDeviceSink> {
 
 #[cfg(target_os = "macos")]
 fn play_system_sound(tone: Tone) {
+    if audio_output_disabled() {
+        return;
+    }
     let sound = match tone {
         Tone::Error => "Basso",
         _ => return,
@@ -1322,6 +1344,9 @@ fn play_system_sound(tone: Tone) {
 /// caller waits for it.
 #[cfg(target_os = "macos")]
 fn spawn_system_sound(sound: &str, level: f32) -> Option<std::process::Child> {
+    if audio_output_disabled() {
+        return None;
+    }
     let volume = level.to_string();
     Command::new("/usr/bin/afplay")
         .args([
@@ -1488,17 +1513,23 @@ mod tests {
     }
 
     /// Every bundled sound of `set` with the longest it may run. The
-    /// classic sounds keep their original lengths.
+    /// classic sounds keep their original lengths, Rise and fall's cancel
+    /// among them.
     fn bundled(set: SoundSet) -> Vec<(&'static str, &'static [u8], Duration)> {
         let bundled = &BUNDLED_SETS[set as usize];
         let classic = set == SoundSet::Classic;
         let budget = |synthesized: u64, classic_ms: u64| {
             Duration::from_millis(if classic { classic_ms } else { synthesized })
         };
+        let cancel = if set == SoundSet::RiseAndFall {
+            Duration::from_millis(2_100)
+        } else {
+            budget(250, 2_100)
+        };
         let mut sounds = vec![
             ("start", bundled.start, budget(130, 300)),
             ("stop", bundled.stop, budget(250, 450)),
-            ("cancel", bundled.cancel, budget(250, 2_100)),
+            ("cancel", bundled.cancel, cancel),
         ];
         let optional = [
             ("done", bundled.done, budget(350, 0)),
@@ -1524,8 +1555,8 @@ mod tests {
         Duration::from_secs_f64((first / channels) as f64 / f64::from(rate))
     }
 
-    /// Every start sounds at once. The classic stop keeps its original soft
-    /// onset.
+    /// Every start sounds at once. The classic stop and cancel keep their
+    /// original soft onsets, and Rise and fall plays Classic's cancel.
     #[test]
     fn bundled_sounds_are_short_and_sound_immediately() {
         for set in SoundSet::ALL {
@@ -1536,7 +1567,12 @@ mod tests {
                     length <= budget,
                     "{set:?} {name} runs {length:?}, over {budget:?}"
                 );
-                if set == SoundSet::Classic && name != "start" {
+                let classic_sound = match set {
+                    SoundSet::Classic => name != "start",
+                    SoundSet::RiseAndFall => name == "cancel",
+                    _ => false,
+                };
+                if classic_sound {
                     continue;
                 }
                 let silence = leading_silence(sound);
@@ -1550,12 +1586,57 @@ mod tests {
 
     #[test]
     fn every_set_but_classic_has_every_sound() {
+        let classic_like = [SoundSet::Classic, SoundSet::RiseAndFall];
         for set in SoundSet::ALL {
             let bundled = &BUNDLED_SETS[set as usize];
             let own = bundled.error.is_some() && bundled.success.is_some();
-            assert_eq!(own, set != SoundSet::Classic, "{set:?}");
-            let done = ![SoundSet::Classic, SoundSet::Thock].contains(&set);
+            assert_eq!(own, !classic_like.contains(&set), "{set:?}");
+            let done = ![SoundSet::Classic, SoundSet::Thock, SoundSet::RiseAndFall].contains(&set);
             assert_eq!(bundled.done.is_some(), done, "{set:?}");
+        }
+        // Rise and fall plays Soft tone's start and Classic's cancel and error.
+        let rise = &BUNDLED_SETS[SoundSet::RiseAndFall as usize];
+        let soft = &BUNDLED_SETS[SoundSet::Soft as usize];
+        let classic = &BUNDLED_SETS[SoundSet::Classic as usize];
+        assert_eq!(rise.start, soft.start);
+        assert_eq!(rise.cancel, classic.cancel);
+        assert_eq!(rise.error, classic.error);
+        assert_ne!(rise.stop, soft.stop);
+    }
+
+    /// A release tail waits out only the audible part of the stop tone, so
+    /// speech carried past the release can still grow it. Classic's file
+    /// runs 428 ms, but its click is over by about 100 ms.
+    #[test]
+    fn stop_tones_count_only_their_audible_part() {
+        for set in SoundSet::ALL {
+            let stop = BUNDLED_SETS[set as usize].stop;
+            let audible = audible::length(stop);
+            assert!(!audible.is_zero(), "{set:?}");
+            let reader = hound::WavReader::new(std::io::Cursor::new(stop)).unwrap();
+            let file = Duration::from_secs_f64(
+                f64::from(reader.duration()) / f64::from(reader.spec().sample_rate),
+            );
+            assert!(audible <= file + Duration::from_millis(10), "{set:?}");
+        }
+        let classic = audible::length(BUNDLED_SETS[SoundSet::Classic as usize].stop);
+        assert!(
+            classic <= Duration::from_millis(150),
+            "Classic's stop counts as {classic:?}"
+        );
+    }
+
+    /// Rise and fall is listed and plays only with its lab on; a saved
+    /// choice of it plays Classic meanwhile and is kept.
+    #[test]
+    fn rise_and_fall_needs_its_lab() {
+        for set in SoundSet::ALL {
+            assert!(set.available(true), "{set:?}");
+            assert_eq!(set.playing(true), set);
+            let off = set != SoundSet::RiseAndFall;
+            assert_eq!(set.available(false), off, "{set:?}");
+            let plays = if off { set } else { SoundSet::Classic };
+            assert_eq!(set.playing(false), plays);
         }
     }
 
@@ -1702,6 +1783,7 @@ mod tests {
             (0, "signature"),
             (2, "click"),
             (3, "soft"),
+            (7, "rise_and_fall"),
             (4, "wood"),
             (5, "analog"),
             (6, "thock"),
@@ -2034,9 +2116,8 @@ mod tests {
 
     /// Times the default output's tone path without recording it: from the
     /// request to the mixer's first pull of the tone, plus one output buffer
-    /// until that sample is presented. `HEX_TONE_PATH=legacy` measures the
-    /// previous path (rodio's default 50 ms buffer). Route the default output
-    /// to a virtual device first so nothing sounds aloud.
+    /// until that sample is presented. Route the default output to a virtual
+    /// device first so nothing sounds aloud.
     #[test]
     #[ignore = "opens the native default output; route it to a silent device or set HEX_TONE_MUTED"]
     fn native_start_tone_path_latency() {
@@ -2068,7 +2149,6 @@ mod tests {
             }
         }
 
-        let legacy = std::env::var("HEX_TONE_PATH").is_ok_and(|path| path == "legacy");
         // A muted probe times a real speaker path without sounding.
         let gain = if std::env::var_os("HEX_TONE_MUTED").is_some() {
             0.0
@@ -2081,15 +2161,7 @@ mod tests {
                 .map(|description| description.name().to_owned());
         eprintln!("default output: {device:?}");
         let start = decode_wav(BUNDLED_SETS[SoundSet::Signature as usize].start).unwrap();
-        let open = || {
-            if legacy {
-                let mut sink = DeviceSinkBuilder::open_default_sink().unwrap();
-                sink.log_on_drop(false);
-                opened(sink)
-            } else {
-                open_output().unwrap()
-            }
-        };
+        let open = || open_output_device().unwrap();
         let measure = |sink: &mut Option<Opened<MixerDeviceSink>>, label: &str| {
             let requested = Instant::now();
             let sink = sink.get_or_insert_with(open);
@@ -2129,8 +2201,7 @@ mod tests {
             .map(|_| measure(&mut sink, "warm").as_millis())
             .collect();
         eprintln!(
-            "{} path: cold {} ms, warm {warm:?} ms",
-            if legacy { "legacy" } else { "current" },
+            "current path: cold {} ms, warm {warm:?} ms",
             cold.as_millis()
         );
     }
@@ -2328,5 +2399,62 @@ mod tests {
                 .to_string(),
             "could not open the audio output"
         );
+    }
+
+    #[test]
+    fn playback_and_system_sounds_are_silent_no_ops_in_tests() {
+        assert!(audio_output_disabled());
+        preload().unwrap();
+        assert!(
+            DICTATION_PLAYER.get().is_none(),
+            "preload never starts the audio worker under #[cfg(test)]"
+        );
+        assert!(
+            open_output().is_err(),
+            "open_output never opens an audio device under #[cfg(test)]"
+        );
+
+        let mut output = FeedbackOutput::<MixerDeviceSink>::new();
+        output.prepare(Instant::now());
+        assert!(!output.is_open());
+
+        set_enabled(true);
+        set_volume(1.0);
+        set_sound_set(SoundSet::Classic);
+        *LAST_STOP.lock().unwrap_or_else(|e| e.into_inner()) = None;
+
+        play(Tone::Error);
+        play(Tone::DictationStart);
+        play_at(
+            Tone::Onboarding(OnboardingTone::Key(KeySoundStyle::Clack, 0)),
+            80,
+        );
+        audition(SoundSet::Signature, Audition::Dictation);
+        stop_audition();
+        play_provisional_start();
+        retract_start();
+        prepare();
+        play(Tone::DictationStop);
+        assert!(
+            LAST_STOP
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some(),
+            "in-memory stop timing updates still run while audio output is disabled"
+        );
+        assert!(DICTATION_PLAYER.get().is_none());
+
+        #[cfg(target_os = "macos")]
+        {
+            play_system_sound(Tone::Error);
+            assert!(
+                spawn_system_sound("Basso", 1.0).is_none(),
+                "spawn_system_sound never spawns afplay under #[cfg(test)]"
+            );
+        }
+
+        *LAST_STOP.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        set_volume(DEFAULT_VOLUME);
+        set_sound_set(SoundSet::default());
     }
 }

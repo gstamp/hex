@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use crate::app_settings::AppSettings;
 use crate::desktop::activity::{DesktopActivity, last_completed_at};
-use crate::desktop::events::EventReader;
+use crate::desktop::events::{EventReader, VoiceState};
 use crate::desktop::host::{
     DesktopListenerSnapshot, DesktopShortcuts, DesktopTranscriptionSnapshot, ListenerStatus,
 };
@@ -57,6 +57,7 @@ pub(super) fn run_runtime(
         activity,
         last_completed_at,
         started_at: shared.started_at,
+        model_menu_cache: ModelMenuCache::default(),
     };
     let mut settings_checked = Instant::now();
     loop {
@@ -146,6 +147,50 @@ pub(super) struct Runtime {
     /// When this runtime started, in the event log's wall-clock ms. Failures
     /// older than this belong to the previous session.
     pub(super) started_at: u64,
+    pub(super) model_menu_cache: ModelMenuCache,
+}
+
+const MODEL_MENU_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[derive(Default)]
+pub(super) struct ModelMenuCache {
+    state: std::cell::RefCell<Option<CachedModelMenu>>,
+}
+
+struct CachedModelMenu {
+    entries: Vec<crate::desktop::tray_menu::ModelMenuEntry>,
+    refreshed_at: Instant,
+    revision: u64,
+    selection: TranscriptionSelection,
+    preparing: bool,
+}
+
+impl ModelMenuCache {
+    pub(super) fn get_with(
+        &self,
+        settings: &AppSettings,
+        preparing: bool,
+        now: Instant,
+        installed: impl Fn(&crate::transcription::models::ModelDefinition, &str) -> bool,
+    ) -> Vec<crate::desktop::tray_menu::ModelMenuEntry> {
+        if let Some(cached) = self.state.borrow().as_ref()
+            && cached.revision == settings.source.revision
+            && cached.selection == settings.transcription
+            && cached.preparing == preparing
+            && now.duration_since(cached.refreshed_at) < MODEL_MENU_CACHE_TTL
+        {
+            return cached.entries.clone();
+        }
+        let entries = crate::desktop::tray_menu::model_menu_entries(settings, preparing, installed);
+        *self.state.borrow_mut() = Some(CachedModelMenu {
+            entries: entries.clone(),
+            refreshed_at: now,
+            revision: settings.source.revision,
+            selection: settings.transcription.clone(),
+            preparing,
+        });
+        entries
+    }
 }
 
 impl Runtime {
@@ -292,7 +337,7 @@ impl Runtime {
 
     /// Follows the keyboard layout switcher's due choice, if any.
     fn switch_with_keyboard(&mut self, now: Instant) {
-        if let Some(choice) = self.keyboard_switcher.take_due(now) {
+        if let Some(choice) = self.keyboard_switcher.take_due_when_idle(now) {
             let selection = TranscriptionSelection {
                 language: choice.language,
                 ..self.settings.transcription_for_model(choice.model)
@@ -319,7 +364,8 @@ impl Runtime {
     /// Feeds one foreground read to the app switcher. Hex's own window and a
     /// moment with no application in front carry no mode, so they leave the
     /// last match and any switch it scheduled alone. A dictation that records
-    /// or transcribes holds a due switch until it finishes.
+    /// or transcribes, or a meeting that records, holds a due switch until it
+    /// finishes.
     pub(super) fn follow_app(
         &mut self,
         observation: crate::transcription::app_model_switching::Observation<'_>,
@@ -341,7 +387,7 @@ impl Runtime {
         ) {
             self.supersede_automatic();
         }
-        if crate::transcription::engine::dictation_busy() {
+        if crate::transcription::app_model_switching::automatic_switch_held() {
             return;
         }
         let Some(choice) = self
@@ -490,7 +536,15 @@ impl Runtime {
             update_status: update_status(),
             update_notes: UPDATER.get().and_then(crate::updater::Updater::notes),
             settings: self.settings.clone(),
+            model_menu: self.model_menu_cache.get_with(
+                &self.settings,
+                preparation.model.is_some(),
+                Instant::now(),
+                crate::transcription::models::is_installed,
+            ),
             preparation,
+            dictating: crate::labs::dictation_menu()
+                && matches!(self.activity.state, Some(VoiceState::Dictating)),
         }
     }
 }

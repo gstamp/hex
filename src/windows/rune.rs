@@ -48,8 +48,17 @@ use crate::rune_ui::Ui;
 use crate::transcription::models::TranscriptionModelId;
 use crate::windows::app::WindowsDesktopHost;
 
-/// How often the runtime refreshes the listener while nothing is asked.
+/// How often the runtime refreshes while the listener, model preparation, or an
+/// automatic model switch is active.
 const RUNTIME_TICK: Duration = Duration::from_millis(250);
+/// How often the runtime refreshes while the Settings window is open but the
+/// listener is idle.
+const WINDOW_IDLE_TICK: Duration = Duration::from_secs(1);
+/// How often the runtime wakes when completely idle in the tray (window closed,
+/// listener off, no preparation). Requests from the tray, window, and local API
+/// wake it immediately; this only polls for external `settings.json` edits and
+/// updater state transitions.
+const TRAY_IDLE_TICK: Duration = Duration::from_secs(10);
 
 /// What the window asks the runtime, in the Linux service's vocabulary so
 /// the shared panes send the same requests on both platforms.
@@ -82,6 +91,9 @@ pub(crate) enum Request {
     PasteLast,
     /// The window's Quit Hex: stop the listener, then end the app.
     Quit,
+    /// Wakes the runtime loop after a window visibility transition so its poll
+    /// cadence adjusts immediately.
+    Wake,
 }
 
 /// A shortcut the listener registers.
@@ -103,6 +115,8 @@ pub(crate) enum ShortcutTarget {
     /// Labs › Model switch shortcut: swaps the dictation model with the
     /// saved other one.
     ModelSwitch,
+    /// Labs › Meeting shortcut: starts or stops recording a meeting.
+    Meeting,
     /// Toggle mode's cancel shortcut.
     Cancel,
 }
@@ -131,6 +145,7 @@ struct Shared {
     wakers: Mutex<Vec<Wake>>,
     /// Where `hex` dictation commands go while a listener runs.
     listener: Mutex<Option<mpsc::Sender<crate::windows::dictation::ListenerCommand>>>,
+    window_open: AtomicBool,
 }
 
 /// The window's connection to the runtime thread.
@@ -159,6 +174,12 @@ impl RuntimeHandle {
     /// Wakes `wake` after every publication.
     pub(crate) fn subscribe(&self, wake: Wake) {
         lock(&self.shared.wakers).push(wake);
+    }
+
+    pub(crate) fn set_window_open(&self, open: bool) {
+        if self.shared.window_open.swap(open, Ordering::AcqRel) != open {
+            let _ = self.requests.send(Request::Wake);
+        }
     }
 }
 
@@ -201,6 +222,12 @@ pub fn open(event_path: PathBuf, shutdown: &'static AtomicBool, start_hidden: bo
         .on_quit(quit_hook)
         .on_window(|window| {
             WINDOW.with(|current| *current.borrow_mut() = Some(window.clone()));
+            // Before the window can come to the front: raw keyboard input
+            // there silences NVDA's and other apps' keyboard hooks (#3348).
+            crate::windows::raw_input::stop_raw_keyboard_input();
+            if let Some(rt) = runtime() {
+                rt.set_window_open(true);
+            }
             let _ = window.with_raw_handle(|handle| {
                 if let rune::raw_window_handle::RawWindowHandle::Win32(handle) = handle.as_raw() {
                     let hwnd = handle.hwnd.get() as HWND;
@@ -255,6 +282,7 @@ pub fn open(event_path: PathBuf, shutdown: &'static AtomicBool, start_hidden: bo
     };
     let (requests, receiver) = mpsc::channel();
     let shared = Arc::new(Shared::default());
+    shared.window_open.store(!start_hidden, Ordering::Release);
     RUNTIME
         .set(RuntimeHandle {
             requests: requests.clone(),
@@ -395,11 +423,26 @@ fn run_runtime(
         dictations,
         processing,
     );
+    // Publish the initial state immediately before waiting so the tray and
+    // window never wait a full idle tick to see the first snapshot.
+    let mut initial = true;
     loop {
-        let mut next = match requests.recv_timeout(RUNTIME_TICK) {
-            Ok(request) => Some(request),
-            Err(RecvTimeoutError::Timeout) => None,
-            Err(RecvTimeoutError::Disconnected) => break,
+        let mut next = if initial {
+            initial = false;
+            requests.try_recv().ok()
+        } else {
+            let wait = if host.is_active() {
+                RUNTIME_TICK
+            } else if shared.window_open.load(Ordering::Acquire) {
+                WINDOW_IDLE_TICK
+            } else {
+                TRAY_IDLE_TICK
+            };
+            match requests.recv_timeout(wait) {
+                Ok(request) => Some(request),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
         };
         let mut quit = false;
         while let Some(request) = next {
@@ -709,24 +752,37 @@ fn tray_view_for(published: &Published, dictation_audio: Option<bool>) -> TrayVi
 /// build.rs) for the taskbar, Alt-Tab, and the caption, so they match the
 /// exe in Explorer and Task Manager. Windows picks the frame that fits each
 /// size and DPI.
+///
+/// Closing the settings window destroys the native window and the next open
+/// makes another, but a window never frees the icons it was given. Load each
+/// size once and hand the same icons to every window, so reopening does not
+/// leak handles. Not `LR_SHARED`: a shared icon is cached by name alone and
+/// would come back at whichever size was loaded first.
 fn apply_window_icon(hwnd: HWND) {
     const APP_ICON: u16 = 1;
+    thread_local! {
+        /// The small and big icons, loaded on the first window. UI-thread only.
+        static ICONS: std::cell::OnceCell<[isize; 2]> = const { std::cell::OnceCell::new() };
+    }
     unsafe {
         let module = GetWindowLongPtrW(hwnd, GWLP_HINSTANCE) as HINSTANCE;
-        for (kind, width, height) in [
-            (ICON_SMALL, SM_CXSMICON, SM_CYSMICON),
-            (ICON_BIG, SM_CXICON, SM_CYICON),
-        ] {
-            let icon = LoadImageW(
-                module,
-                APP_ICON as usize as *const u16,
-                IMAGE_ICON,
-                GetSystemMetrics(width),
-                GetSystemMetrics(height),
-                LR_DEFAULTCOLOR,
-            );
-            if !icon.is_null() {
-                SendMessageW(hwnd, WM_SETICON, kind as usize, icon as isize);
+        let icons = ICONS.with(|icons| {
+            *icons.get_or_init(|| {
+                [(SM_CXSMICON, SM_CYSMICON), (SM_CXICON, SM_CYICON)].map(|(width, height)| {
+                    LoadImageW(
+                        module,
+                        APP_ICON as usize as *const u16,
+                        IMAGE_ICON,
+                        GetSystemMetrics(width),
+                        GetSystemMetrics(height),
+                        LR_DEFAULTCOLOR,
+                    ) as isize
+                })
+            })
+        });
+        for (kind, icon) in [ICON_SMALL, ICON_BIG].into_iter().zip(icons) {
+            if icon != 0 {
+                SendMessageW(hwnd, WM_SETICON, kind as usize, icon);
             }
         }
     }

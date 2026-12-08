@@ -8,8 +8,16 @@
 //! order on one thread, because a live stream holds the model's compute lease.
 
 use std::collections::VecDeque;
+pub(crate) mod pause_casing;
+mod pause_chunks;
 mod slot;
 mod streaming;
+mod yielding;
+
+pub use pause_chunks::PauseChunks;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use pause_chunks::trim_leading_silence;
+pub(crate) use yielding::{PREEMPTED, Yielding, YieldingStream};
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
@@ -29,6 +37,17 @@ use streaming::*;
 pub(crate) type Model = crate::transcription::WarmTranscriber;
 #[cfg(not(target_os = "macos"))]
 pub(crate) type Model = crate::transcription::local_transcriber::LocalTranscriber;
+
+fn model_id(model: &Model) -> Option<crate::transcription::models::TranscriptionModelId> {
+    #[cfg(target_os = "macos")]
+    {
+        model.model_id()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Some(model.model_id())
+    }
+}
 
 /// Transcribes a complete 16 kHz clip offline on the engine thread.
 pub(crate) type Offline = Box<dyn FnOnce(&mut Model, Vec<f32>) -> Result<String, String> + Send>;
@@ -114,8 +133,13 @@ pub(crate) enum Command {
     Cancel {
         stream: u64,
     },
+    PreEncodeChunk(pause_chunks::PreEncodeChunk),
+    CancelChunks {
+        session: u64,
+    },
     Finish {
         stream: Option<u64>,
+        pause_chunks: Option<pause_chunks::PauseChunkFinish>,
         clip: Vec<f32>,
         offline: Offline,
         job: Job,
@@ -160,9 +184,6 @@ pub(crate) enum Command {
     },
     Shutdown,
 }
-
-/// Why a yielding stream ended without its text: dictation needed the engine.
-pub(crate) const PREEMPTED: &str = "the stream gave way to dictation";
 
 /// A live stream's text so far, as the model reports it after each feed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -217,126 +238,6 @@ impl Partials {
     }
 }
 
-/// State shared between a yielding stream's owner and the engine worker.
-struct YieldingState {
-    open: AtomicBool,
-    /// Samples the model has consumed.
-    consumed: AtomicUsize,
-    partials: Partials,
-}
-
-/// The engine worker's unique handle to a yielding stream. Dropping it always
-/// marks the stream closed, so a feed error, cancel, preemption, refused
-/// begin, or shutdown can never leave the owner waiting on a dead stream.
-pub(crate) struct Yielding(Arc<YieldingState>);
-
-impl Yielding {
-    fn pair() -> (Self, Arc<YieldingState>) {
-        let state = Arc::new(YieldingState {
-            open: AtomicBool::new(true),
-            consumed: AtomicUsize::default(),
-            partials: Partials::default(),
-        });
-        (Self(state.clone()), state)
-    }
-
-    fn record_consumed(&self, samples: usize, partial: Partial) {
-        self.0.consumed.fetch_add(samples, Ordering::AcqRel);
-        self.0.partials.publish(partial);
-    }
-
-    fn close(self) {
-        drop(self);
-    }
-}
-
-impl Drop for Yielding {
-    fn drop(&mut self) {
-        self.0.open.store(false, Ordering::Release);
-    }
-}
-
-/// A live stream that gives way to dictation (`/streams`). Unlike a
-/// [`LiveStream`] it is not a dictation request: background work sent before
-/// it still runs, and any dictation request closes it. Feed it 16 kHz audio,
-/// then [`Self::finish`] it or drop it to cancel.
-pub(crate) struct YieldingStream {
-    id: u64,
-    cancel: CancelToken,
-    state: Arc<YieldingState>,
-    sent: usize,
-    finished: bool,
-    commands: Sender<Command>,
-}
-
-impl YieldingStream {
-    /// Whether the stream is still open on the engine. Once dictation closes
-    /// it, its audio must be transcribed some other way.
-    pub(crate) fn open(&self) -> bool {
-        self.state.open.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn feed(&mut self, samples: &[f32]) {
-        if samples.is_empty() || !self.open() {
-            return;
-        }
-        self.sent += samples.len();
-        let _ = self.commands.send(Command::Feed {
-            stream: self.id,
-            samples: samples.to_vec(),
-        });
-    }
-
-    /// Samples sent that the model has not consumed yet. Keeping this small
-    /// keeps a dictation request from queueing behind a pile of feeds.
-    pub(crate) fn in_flight(&self) -> usize {
-        self.sent
-            .saturating_sub(self.state.consumed.load(Ordering::Acquire))
-    }
-
-    /// The model's latest text for the audio fed so far.
-    pub(crate) fn partial(&self) -> Option<Partial> {
-        self.state.partials.latest()
-    }
-
-    /// Finalizes the stream within `deadline`. It fails with [`PREEMPTED`]
-    /// when dictation closed it first, and is aborted when the engine does
-    /// not reach it in time; either way nothing was lost but this text.
-    pub(crate) fn finish(mut self, deadline: Duration) -> Result<String, String> {
-        self.finished = true;
-        if !self.open() {
-            return Err(PREEMPTED.into());
-        }
-        let (reply, receiver) = mpsc::sync_channel(1);
-        if self
-            .commands
-            .send(Command::FinishYielding {
-                stream: self.id,
-                reply,
-            })
-            .is_err()
-        {
-            return Err("transcription engine stopped".into());
-        }
-        match receiver.recv_timeout(deadline) {
-            Ok(result) => result,
-            Err(RecvTimeoutError::Timeout) => {
-                self.cancel.cancel();
-                Err("the stream missed its finish deadline".into())
-            }
-            Err(RecvTimeoutError::Disconnected) => Err("transcription engine stopped".into()),
-        }
-    }
-}
-
-impl Drop for YieldingStream {
-    fn drop(&mut self) {
-        if !self.finished {
-            let _ = self.commands.send(Command::Cancel { stream: self.id });
-        }
-    }
-}
-
 /// One finish request as the worker sees it: its own cancellation, so a
 /// timeout aborts this job and never a later capture, and its reply.
 pub(crate) struct Job {
@@ -362,6 +263,7 @@ enum Reply {
 
 #[derive(Debug)]
 pub struct Transcribed {
+    pub model: Option<crate::transcription::models::TranscriptionModelId>,
     pub text: String,
     pub source: Source,
     /// Time from the finish request to the final text.
@@ -371,6 +273,9 @@ pub struct Transcribed {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
     Stream,
+    /// Completed pause-separated chunks decoded offline during capture, joined
+    /// with the final tail chunk at release.
+    Chunked,
     Offline,
     /// The stream could not be used; the reason is logged with the result.
     Fallback(String),
@@ -380,6 +285,7 @@ impl Source {
     pub fn label(&self) -> &str {
         match self {
             Self::Stream => "stream",
+            Self::Chunked => "chunked",
             Self::Offline => "offline",
             Self::Fallback(_) => "fallback",
         }
@@ -506,6 +412,7 @@ pub struct PendingTranscript {
     reply: Receiver<Reply>,
     cancel: CancelToken,
     stream_cancel: Option<CancelToken>,
+    chunk_cancel: Option<CancelToken>,
     stalled: Arc<AtomicBool>,
     /// How long the job may run once started: its allowance plus the clip's.
     job: Duration,
@@ -568,6 +475,9 @@ impl PendingTranscript {
         if let Some(stream) = &self.stream_cancel {
             stream.cancel();
         }
+        if let Some(chunks) = &self.chunk_cancel {
+            chunks.cancel();
+        }
     }
 }
 
@@ -609,6 +519,7 @@ impl TranscriptionEngine {
             requests: requests.clone(),
             held: held.clone(),
             dictating: dictating.clone(),
+            chunk_cache: None,
         };
         let thread = thread::Builder::new()
             .name("transcription-engine".into())
@@ -646,6 +557,7 @@ impl TranscriptionEngine {
                 selection: None,
                 backend: None,
                 streams: true,
+                model_streams: true,
             })),
             dictating: Arc::default(),
             next_stream: AtomicU64::new(0),
@@ -660,6 +572,22 @@ impl TranscriptionEngine {
     pub(crate) fn for_test_without_streaming() -> (Self, Receiver<Command>) {
         let (engine, receiver) = Self::for_test();
         *engine.held.lock().unwrap_or_else(|e| e.into_inner()) = HeldState::Empty;
+        (engine, receiver)
+    }
+
+    /// Like [`Self::for_test`] holding a specific GGUF `selection`.
+    #[cfg(test)]
+    pub(crate) fn for_test_with_selection(
+        selection: crate::transcription::models::TranscriptionSelection,
+        streams: bool,
+    ) -> (Self, Receiver<Command>) {
+        let (engine, receiver) = Self::for_test();
+        *engine.held.lock().unwrap_or_else(|e| e.into_inner()) = HeldState::Loaded {
+            selection: Some(selection),
+            backend: None,
+            streams,
+            model_streams: true,
+        };
         (engine, receiver)
     }
 
@@ -686,12 +614,25 @@ impl TranscriptionEngine {
     /// clip samples: Hex's own sounds at the capture's head, never a lost
     /// opening.
     pub fn begin_ignoring_head(&self, head_ignored: usize) -> Option<LiveStream> {
+        self.begin_where(
+            head_ignored,
+            std::env::var("HEX_STREAMING").as_deref() == Ok("1"),
+        )
+    }
+
+    fn begin_where(&self, head_ignored: usize, forced: bool) -> Option<LiveStream> {
         if !self.streams() {
+            return None;
+        }
+        let partials = (self.live_text)().then(Partials::default);
+        let held = self.held.lock().unwrap_or_else(|error| error.into_inner());
+        let skip = held.skips_stream_without_live_text();
+        drop(held);
+        if !forced && partials.is_none() && skip {
             return None;
         }
         let id = self.next_stream.fetch_add(1, Ordering::Relaxed) + 1;
         let cancel = CancelToken::new();
-        let partials = (self.live_text)().then(Partials::default);
         self.requests.fetch_add(1, Ordering::AcqRel);
         self.commands
             .send(Command::Begin {
@@ -709,6 +650,20 @@ impl TranscriptionEngine {
             commands: self.commands.clone(),
             partials: partials.map(|partials| (partials, 0)),
         })
+    }
+
+    /// Opens a background pause-chunk encoder when a GGUF model is held (or
+    /// parked). Sends zero commands until a long dictation crosses a natural
+    /// pause, so short dictations take the single-clip path untouched.
+    pub fn begin_pause_chunks(&self) -> Option<PauseChunks> {
+        let selection = self.held_selection()?;
+        let id = self.next_stream.fetch_add(1, Ordering::Relaxed) + 1;
+        Some(PauseChunks::new(
+            id,
+            selection,
+            self.requests.clone(),
+            self.commands.clone(),
+        ))
     }
 
     /// Opens a stream that gives way to dictation, when the loaded model can
@@ -746,11 +701,18 @@ impl TranscriptionEngine {
     }
 
     /// Finishes a capture with its complete 16 kHz clip. Without a stream,
-    /// or when the stream is unusable, the clip is transcribed offline.
+    /// or when the stream is unusable, the clip is transcribed offline (using
+    /// any pre-encoded pause chunks for long captures).
     #[cfg(not(target_os = "macos"))]
-    pub fn finish(&self, stream: Option<LiveStream>, clip: Vec<f32>) -> Result<PendingTranscript> {
-        self.finish_with(
+    pub fn finish(
+        &self,
+        stream: Option<LiveStream>,
+        pause_chunks: Option<PauseChunks>,
+        clip: Vec<f32>,
+    ) -> Result<PendingTranscript> {
+        self.finish_with_chunks(
             stream,
+            pause_chunks,
             clip,
             Box::new(|model, clip| {
                 // Labs › Skip long pauses, asked as the run starts, then
@@ -766,9 +728,22 @@ impl TranscriptionEngine {
     }
 
     /// Like `finish`, with the caller's offline transcription of the clip.
+    #[cfg(test)]
     pub fn finish_with(
         &self,
         stream: Option<LiveStream>,
+        clip: Vec<f32>,
+        offline: Offline,
+    ) -> Result<PendingTranscript> {
+        self.finish_with_chunks(stream, None, clip, offline)
+    }
+
+    /// Like `finish_with`, joining any completed background pause chunks with
+    /// an offline decode of only the remaining tail.
+    pub fn finish_with_chunks(
+        &self,
+        stream: Option<LiveStream>,
+        pause_chunks: Option<PauseChunks>,
         clip: Vec<f32>,
         offline: Offline,
     ) -> Result<PendingTranscript> {
@@ -779,11 +754,20 @@ impl TranscriptionEngine {
             }
             None => (None, None),
         };
-        self.request(clip.len(), stream_cancel, |job| Command::Finish {
-            stream,
-            clip,
-            offline,
-            job,
+        let pause_chunks = if stream.is_none() {
+            pause_chunks.and_then(PauseChunks::into_finish)
+        } else {
+            None
+        };
+        let chunk_cancel = pause_chunks.as_ref().map(|finish| finish.cancel.clone());
+        self.request(clip.len(), stream_cancel, chunk_cancel, |job| {
+            Command::Finish {
+                stream,
+                pause_chunks,
+                clip,
+                offline,
+                job,
+            }
         })
     }
 
@@ -791,7 +775,7 @@ impl TranscriptionEngine {
     /// ever interrupting a live stream: one open when it arrives finishes
     /// first. Background work sent before it yields, as to a finish.
     pub fn foreground(&self, clip: Vec<f32>, offline: Offline) -> Result<PendingTranscript> {
-        self.request(clip.len(), None, |job| Command::Foreground {
+        self.request(clip.len(), None, None, |job| Command::Foreground {
             clip,
             offline,
             job,
@@ -802,6 +786,7 @@ impl TranscriptionEngine {
         &self,
         samples: usize,
         stream_cancel: Option<CancelToken>,
+        chunk_cancel: Option<CancelToken>,
         command: impl FnOnce(Job) -> Command,
     ) -> Result<PendingTranscript> {
         let (reply, receiver) = mpsc::channel();
@@ -818,6 +803,7 @@ impl TranscriptionEngine {
             reply: receiver,
             cancel,
             stream_cancel,
+            chunk_cancel,
             stalled: self.stalled.clone(),
             job,
             stream_finish: self.deadlines.stream_finish,
@@ -840,6 +826,17 @@ impl TranscriptionEngine {
         &self,
         work: impl FnOnce(&mut Model) -> R + Send + 'static,
     ) -> Result<Option<R>> {
+        self.background_pending(work)?
+            .recv()
+            .map_err(|_| eyre!("transcription engine stopped"))
+    }
+
+    /// Queues yielding work without waiting on inference. The caller owns
+    /// cancellation and bounds its outstanding requests.
+    pub(crate) fn background_pending<R: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut Model) -> R + Send + 'static,
+    ) -> Result<Receiver<Option<R>>> {
         let (reply, receiver) = mpsc::channel();
         let generation = self.requests.load(Ordering::Acquire);
         self.commands
@@ -850,9 +847,7 @@ impl TranscriptionEngine {
                 }),
             })
             .map_err(|_| eyre!("transcription engine stopped"))?;
-        receiver
-            .recv()
-            .map_err(|_| eyre!("transcription engine stopped"))
+        Ok(receiver)
     }
 
     /// Replaces the model with `selection` after every command already sent:
@@ -947,6 +942,34 @@ impl TranscriptionEngine {
 /// counts from its press.
 fn recording() -> bool {
     crate::audio::idle_sleep::held() || dictation_busy()
+}
+
+fn reload_if_parked<'a>(slot: &'a mut ModelSlot, held: &Held) -> Option<&'a mut Model> {
+    if let Some(selection) = slot.reload_target() {
+        let started = Instant::now();
+        match reload(&selection) {
+            Ok(model) => {
+                tracing::info!(
+                    model = ?selection.model,
+                    load_ms = started.elapsed().as_millis(),
+                    "reloaded the speech model"
+                );
+                *slot = ModelSlot::loaded(model);
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error = format!("{error:#}"),
+                    "could not reload the speech model"
+                );
+                *slot = ModelSlot::ReloadFailed {
+                    selection,
+                    error: error.to_string(),
+                };
+            }
+        }
+        *held.lock().unwrap_or_else(|error| error.into_inner()) = slot.snapshot();
+    }
+    slot.model_mut()
 }
 
 /// The model `selection` loads into, prewarmed, as the engine held it.
@@ -1082,6 +1105,7 @@ struct Worker {
     requests: Arc<AtomicU64>,
     held: Held,
     dictating: Arc<AtomicBool>,
+    chunk_cache: Option<pause_chunks::ChunkCache>,
 }
 
 /// How a live stream ended inside the worker.
@@ -1115,6 +1139,7 @@ impl Worker {
                     partials,
                     head_ignored,
                 } => {
+                    self.chunk_cache = None;
                     self.dictating.store(true, Ordering::Release);
                     crate::dictation::vocabulary::for_dictation(|| {
                         self.stream(
@@ -1145,8 +1170,25 @@ impl Worker {
                 // The stream already ended, so its finalize cannot see a
                 // later head. It is dropped.
                 Command::IgnoreHead { .. } => {}
+                Command::PreEncodeChunk(chunk) => {
+                    self.dictating.store(true, Ordering::Release);
+                    crate::dictation::vocabulary::for_dictation(|| {
+                        self.pre_encode_chunk(chunk);
+                    });
+                    self.dictating.store(false, Ordering::Release);
+                }
+                Command::CancelChunks { session } => {
+                    if self
+                        .chunk_cache
+                        .as_ref()
+                        .is_some_and(|cache| cache.matches(session))
+                    {
+                        self.chunk_cache = None;
+                    }
+                }
                 Command::Finish {
                     stream,
+                    pause_chunks,
                     clip,
                     offline,
                     job,
@@ -1159,7 +1201,12 @@ impl Worker {
                     };
                     self.dictating.store(true, Ordering::Release);
                     crate::dictation::vocabulary::for_dictation(|| {
-                        self.run_offline(clip, offline, source, job);
+                        if let Some(finish) = pause_chunks {
+                            self.run_chunked_finish(finish, clip, offline, job);
+                        } else {
+                            self.chunk_cache = None;
+                            self.run_offline(clip, offline, source, job);
+                        }
                     });
                     self.dictating.store(false, Ordering::Release);
                 }
@@ -1168,6 +1215,7 @@ impl Worker {
                 }
                 #[cfg(target_os = "macos")]
                 Command::Run(work) => {
+                    self.chunk_cache = None;
                     if let Some(model) = self.slot.model_mut() {
                         work(model);
                     } else {
@@ -1184,11 +1232,13 @@ impl Worker {
                 }
                 #[cfg(not(target_os = "macos"))]
                 Command::Run(work) => {
+                    self.chunk_cache = None;
                     if let Some(model) = self.model() {
                         work(model);
                     }
                 }
                 Command::Reload { selection, reply } => {
+                    self.chunk_cache = None;
                     tracing::info!(model = ?selection.model, "replacing the speech model in place");
                     // Drop the running model first so its GPU memory is free
                     // before loading the replacement.
@@ -1289,31 +1339,7 @@ impl Worker {
     /// The model, reloading an unloaded or previously failed one first. Audio
     /// sent meanwhile waits in the queue, so nothing recorded is lost.
     fn model(&mut self) -> Option<&mut Model> {
-        if let Some(selection) = self.slot.reload_target() {
-            let started = Instant::now();
-            match reload(&selection) {
-                Ok(model) => {
-                    tracing::info!(
-                        model = ?selection.model,
-                        load_ms = started.elapsed().as_millis(),
-                        "reloaded the speech model"
-                    );
-                    self.slot = ModelSlot::loaded(model);
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        error = format!("{error:#}"),
-                        "could not reload the speech model"
-                    );
-                    self.slot = ModelSlot::ReloadFailed {
-                        selection,
-                        error: error.to_string(),
-                    };
-                }
-            }
-            self.publish_slot();
-        }
-        self.slot.model_mut()
+        reload_if_parked(&mut self.slot, &self.held)
     }
 
     /// Publishes the current model slot's selection, device, and streaming
@@ -1356,19 +1382,10 @@ impl Worker {
             .and_then(|model| model.stream_options().cloned());
         let Some(options) = options else {
             let loaded = self.slot.model().is_some();
-            let model_streams = self
-                .slot
-                .model()
-                .and_then(|model| model.gguf_selection())
-                // An imported model's catalog entry says it can't stream, but
-                // its GGUF is only checked when it loads.
-                .filter(|selection| {
-                    !matches!(
-                        selection.model,
-                        crate::transcription::models::TranscriptionModelId::Custom(_)
-                    )
-                })
-                .map(|selection| crate::transcription::models::definition(selection.model).streams);
+            let model_streams = self.slot.model().and_then(|model| {
+                let selection = model.gguf_selection()?;
+                Some(slot::streams_somewhere(model, selection))
+            });
             match loaded {
                 true => tracing::info!(
                     stream = id,
@@ -1437,6 +1454,7 @@ impl Worker {
                 let result = result.and_then(|text| check_closing_mark(text, closing_mark));
                 match result {
                     Ok(text) => job.finish(Ok(Transcribed {
+                        model: model_id(model),
                         text,
                         source: Source::Stream,
                         finish_ms: started.elapsed().as_millis() as u64,
@@ -1518,6 +1536,7 @@ impl Worker {
             offline(model, clip)
         })
         .map(|text| Transcribed {
+            model: model_id(model),
             text: text.trim().to_string(),
             source,
             finish_ms: started.elapsed().as_millis() as u64,
@@ -1535,8 +1554,29 @@ mod tests {
     #[test]
     fn source_labels_distinguish_fallbacks() {
         assert_eq!(Source::Stream.label(), "stream");
+        assert_eq!(Source::Chunked.label(), "chunked");
         assert_eq!(Source::Offline.label(), "offline");
         assert_eq!(Source::Fallback("x".into()).label(), "fallback");
+    }
+
+    #[test]
+    fn stale_cancel_chunks_never_interrupts_an_active_live_stream() {
+        let (tx, rx) = mpsc::channel();
+        let mut fake = FakeStream::default();
+        let stalled = AtomicBool::new(false);
+        let mut deferred = VecDeque::new();
+        let mut stats = FeedStats::default();
+        tx.send(Command::Feed {
+            stream: 2,
+            samples: vec![0.2; 16],
+        })
+        .unwrap();
+        tx.send(Command::CancelChunks { session: 1 }).unwrap();
+        tx.send(Command::Cancel { stream: 2 }).unwrap();
+        let ended = drive_stream(2, &mut fake, &rx, &stalled, None, &mut deferred, &mut stats);
+        assert!(matches!(ended, StreamEnd::Cancelled));
+        assert!(deferred.is_empty());
+        assert_eq!(fake.fed.len(), 16);
     }
 
     #[test]
@@ -1660,6 +1700,7 @@ mod tests {
             text: "streamed 8".into(),
             source: Source::Stream,
             finish_ms: 0,
+            model: None,
         }));
         assert_eq!(dictation.wait().unwrap().source, Source::Stream);
         // The chunk waits to run after the stream.
@@ -1888,6 +1929,46 @@ mod tests {
         assert_eq!(
             finish_with_text_bounds(&clip, Some(500), 4_200),
             Ok(format!("streamed {}", clip.len()))
+        );
+    }
+
+    #[test]
+    fn steady_quiet_noise_before_the_text_is_not_a_lost_opening() {
+        use crate::transcription::pause_segmenter::tests::noise;
+        // #3455: the capture opens on digital silence, then 1.2 s of hiss at
+        // about -48 dBFS precedes the speech. The floor rises too slowly to
+        // catch the hiss, yet it is steady noise, not speech the stream lost.
+        let mut seed = 2_344;
+        let mut clip = vec![0.0; 4_800]; // 300 ms
+        clip.extend(noise(1_200, -48.0, &mut seed));
+        clip.extend(tone(16_000)); // the text's own speech, 1500-2500 ms
+        clip.extend(vec![0.0; 3_200]);
+        assert_eq!(
+            finish_with_text_bounds(&clip, Some(1_500), 2_500),
+            Ok(format!("streamed {}", clip.len()))
+        );
+    }
+
+    #[test]
+    fn a_quiet_spoken_opening_the_stream_lost_still_falls_back() {
+        use crate::transcription::pause_segmenter::tests::noise;
+        // Syllables at the same -48 dBFS, rising and falling as speech does,
+        // then a pause and the text: the stream lost a quiet opening.
+        let mut seed = 2_344;
+        let mut clip = vec![0.0; 4_800]; // 300 ms
+        for _ in 0..6 {
+            clip.extend(noise(120, -48.0, &mut seed));
+            clip.extend(vec![0.0; 960]); // a 60 ms dip between syllables
+        }
+        clip.resize(32_000, 0.0); // a pause to 2 s
+        clip.extend(tone(16_000)); // the text's own speech, 2000-3000 ms
+        clip.extend(vec![0.0; 3_200]);
+        let result = finish_with_text_bounds(&clip, Some(2_000), 3_000);
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|reason| reason.contains("precedes")),
+            "{result:?}"
         );
     }
 
@@ -2870,6 +2951,7 @@ mod tests {
                 text: "late but fine".into(),
                 source: Source::Offline,
                 finish_ms: 0,
+                model: None,
             }));
         });
         assert_eq!(pending.wait().unwrap().text, "late but fine");
@@ -3020,6 +3102,7 @@ mod tests {
                 selection: None,
                 backend: None,
                 streams: true,
+                model_streams: true,
             };
         }
 
@@ -3276,6 +3359,94 @@ mod tests {
         ));
     }
 
+    fn hold_streaming(
+        engine: &TranscriptionEngine,
+        model: crate::transcription::models::TranscriptionModelId,
+    ) {
+        *engine.held.lock().unwrap() = HeldState::Loaded {
+            selection: Some(crate::transcription::models::TranscriptionSelection {
+                model,
+                language: "en".into(),
+            }),
+            backend: None,
+            streams: true,
+            model_streams: true,
+        };
+    }
+
+    /// Unified English's stream usually drops the closing mark and the whole
+    /// clip is decoded after it anyway (#1933). With no live words to show, a
+    /// dictation skips the stream and decodes its clip once.
+    #[test]
+    fn a_unified_english_dictation_without_live_text_decodes_the_clip_once() {
+        let (engine, commands) = TranscriptionEngine::for_test();
+        hold_streaming(
+            &engine,
+            crate::transcription::models::TranscriptionModelId::ParakeetUnifiedEnglish,
+        );
+        assert!(engine.begin().is_none());
+        engine
+            .finish_with(None, vec![0.0; 7], Box::new(|_, _| Ok(String::new())))
+            .unwrap();
+        assert!(matches!(
+            commands.try_iter().collect::<Vec<_>>().as_slice(),
+            [Command::Finish { stream: None, .. }]
+        ));
+    }
+
+    /// Live words still need the stream; its text stays checked for the mark.
+    #[test]
+    fn a_unified_english_dictation_with_live_text_still_streams() {
+        let (engine, commands) = TranscriptionEngine::for_test();
+        let engine = engine.with_live_text();
+        hold_streaming(
+            &engine,
+            crate::transcription::models::TranscriptionModelId::ParakeetUnifiedEnglish,
+        );
+        let _stream = engine.begin().expect("live text needs the stream");
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Begin {
+                partials: Some(_),
+                ..
+            })
+        ));
+    }
+
+    /// `HEX_STREAMING=1` forces a live stream for diagnostics and CI even when
+    /// live words are off.
+    #[test]
+    fn forced_streaming_still_opens_unified_english_without_live_text() {
+        let (engine, commands) = TranscriptionEngine::for_test();
+        hold_streaming(
+            &engine,
+            crate::transcription::models::TranscriptionModelId::ParakeetUnifiedEnglish,
+        );
+        let _stream = engine
+            .begin_where(0, true)
+            .expect("HEX_STREAMING=1 forces the stream");
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Begin { partials: None, .. })
+        ));
+    }
+
+    /// A model whose stream is trusted without a closing mark keeps streaming
+    /// for its speed, live text or not.
+    #[test]
+    fn other_streaming_models_stream_without_live_text() {
+        let (engine, commands) = TranscriptionEngine::for_test();
+        hold_streaming(
+            &engine,
+            crate::transcription::models::TranscriptionModelId::ParakeetV3,
+        );
+        let _stream = engine.begin().expect("the model streams");
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Begin { partials: None, .. })
+        ));
+    }
+
     /// A capture that wanted live text is told which side refuses: the
     /// model's own definition, or the device it loaded on.
     #[test]
@@ -3294,6 +3465,7 @@ mod tests {
             }),
             backend: None,
             streams: false,
+            model_streams: true,
         };
         assert_eq!(
             engine.stream_refusal(),
@@ -3308,13 +3480,14 @@ mod tests {
             }),
             backend: None,
             streams: false,
+            model_streams: false,
         };
         assert_eq!(
             engine.stream_refusal(),
             Some("the selected speech model doesn't stream")
         );
-        // An imported model's catalog entry says it can't stream, but its
-        // GGUF is only checked when it loads: blame the device instead.
+        // An imported model whose family streams, loaded where it can't:
+        // blame the device.
         *engine.held.lock().unwrap() = HeldState::Loaded {
             selection: Some(crate::transcription::models::TranscriptionSelection {
                 model: crate::transcription::models::TranscriptionModelId::Custom(
@@ -3325,6 +3498,7 @@ mod tests {
             }),
             backend: None,
             streams: false,
+            model_streams: true,
         };
         assert_eq!(
             engine.stream_refusal(),
@@ -3332,5 +3506,44 @@ mod tests {
                 "the speech model isn't streaming on this device (a CPU, or a GPU that could not start streaming)"
             )
         );
+        // An imported model whose family never streams, such as Qwen3-ASR,
+        // names the model rather than a healthy GPU (issue 3121).
+        *engine.held.lock().unwrap() = HeldState::Loaded {
+            selection: Some(crate::transcription::models::TranscriptionSelection {
+                model: crate::transcription::models::TranscriptionModelId::Custom(
+                    crate::transcription::models::CustomModelId::parse("custom-0123456789abcdef")
+                        .unwrap(),
+                ),
+                language: "en".into(),
+            }),
+            backend: None,
+            streams: false,
+            model_streams: false,
+        };
+        assert_eq!(
+            engine.stream_refusal(),
+            Some("the selected speech model doesn't stream")
+        );
+    }
+}
+
+#[cfg(test)]
+mod rolling_priority_tests {
+    use super::*;
+
+    #[test]
+    fn asynchronous_capture_work_uses_the_background_generation_and_refusal() {
+        let (engine, commands) = TranscriptionEngine::for_test();
+        let reply = engine
+            .background_pending(|_| panic!("refused work must not run"))
+            .unwrap();
+        let Some(Command::Background { generation, work }) = commands.try_iter().next() else {
+            panic!("capture work must be background, never foreground");
+        };
+        let _dictation = engine.begin().unwrap();
+        assert_ne!(generation, engine.requests.load(Ordering::Acquire));
+        // This is the worker's response to a stale generation or live stream.
+        work(None);
+        assert!(reply.recv().unwrap().is_none());
     }
 }

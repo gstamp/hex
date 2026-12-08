@@ -3,12 +3,14 @@
 //! and fake a slower download. Every build logs how long the download
 //! showed for.
 
+use rune::{El, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize};
 
+use super::super::super::controls::Paint;
 use super::super::live;
 use super::*;
 
-/// Whether this build has the strip, and the jokes that swear.
+/// Whether this build has the strip.
 const ON: bool = cfg!(hex_dev_onboarding);
 
 /// How fast the download shows, at most.

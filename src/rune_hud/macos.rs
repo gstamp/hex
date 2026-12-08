@@ -47,26 +47,37 @@ pub(crate) fn pointer_screen(
                 && pointer.y <= frame.origin.y + frame.size.height
         })
         .or_else(|| NSScreen::mainScreen(mtm))?;
+    Some((
+        screen_metrics(&screen),
+        primary.frame().origin.y + primary.frame().size.height,
+        screen.backingScaleFactor(),
+        screen_number(&screen),
+    ))
+}
+
+fn screen_metrics(screen: &NSScreen) -> hud_placement::Screen {
     let rect = |r: NSRect| hud_placement::Rect {
         x: r.origin.x,
         y: r.origin.y,
         width: r.size.width,
         height: r.size.height,
     };
-    let metrics = hud_placement::Screen {
+    hud_placement::Screen {
         frame: rect(screen.frame()),
         visible: rect(screen.visibleFrame()),
         safe_top: screen.safeAreaInsets().top,
         aux_left: screen.auxiliaryTopLeftArea().size.width,
         aux_right: screen.auxiliaryTopRightArea().size.width,
         bar: NSStatusBar::systemStatusBar().thickness(),
-    };
-    Some((
-        metrics,
-        primary.frame().origin.y + primary.frame().size.height,
-        screen.backingScaleFactor(),
-        screen_number(&screen),
-    ))
+    }
+}
+
+/// Metrics for the display whose `NSScreenNumber` (`CGDirectDisplayID`) is `id`.
+pub(crate) fn screen_by_id(mtm: MainThreadMarker, id: u32) -> Option<hud_placement::Screen> {
+    NSScreen::screens(mtm)
+        .iter()
+        .find(|screen| screen_number(screen) == Some(id))
+        .map(|screen| screen_metrics(&screen))
 }
 
 /// The screen's `NSScreenNumber` (`CGDirectDisplayID`), the id Rune's
@@ -86,10 +97,7 @@ fn content(island_spread: f32) -> hud_placement::Content {
     let (width, height) = WINDOW;
     hud_placement::Content {
         window: (f64::from(width), f64::from(height)),
-        plate: (
-            f64::from(width) - 24.0,
-            f64::from(crate::rune_hud::dot_scope::PLATE_HEIGHT),
-        ),
+        plate: (f64::from(width) - 24.0, f64::from(super::plate_height())),
         island_spread: f64::from(island_spread),
     }
 }
@@ -213,9 +221,12 @@ impl DictationIndicatorUi {
     }
 
     /// Whether the HUD wants the display's frames: the pump ticks every
-    /// frame only while it does.
+    /// frame only while it is both shown and animating.
     pub(crate) fn animating(&self) -> bool {
-        self.hud.animating.load(Ordering::Acquire)
+        super::wants_frame(
+            self.hud.animating.load(Ordering::Acquire),
+            self.hud.shown.load(Ordering::Acquire),
+        )
     }
 
     /// Keeps a showing HUD on the pointer's screen and the active Space, and
@@ -226,15 +237,22 @@ impl DictationIndicatorUi {
         if !shown {
             // Each show gets a fresh budget.
             self.rehome.hide();
-        } else if let Some(mtm) = MainThreadMarker::new() {
+            return;
+        }
+        if let Some(mtm) = MainThreadMarker::new() {
             self.rehome_on_active_space(mtm);
         }
         if !animating {
             return;
         }
-        self.hud.overlay.update_if(|hud, _| {
+        let pointer =
+            (crate::labs::liquid_glass_hud() && !crate::labs::classic_indicator()).then(|| {
+                let p = NSEvent::mouseLocation();
+                (p.x, p.y)
+            });
+        self.hud.overlay.update_if(move |hud, _| {
             hud.sync_placement();
-            false
+            hud.sync_pointer_hover(pointer)
         });
     }
 
@@ -373,6 +391,51 @@ impl Hud {
         }
     }
 
+    /// Keeps `OverlayInput::None` on every normal press while Labs › Liquid Glass
+    /// HUD is off or the pointer is outside the pill, flipping to
+    /// `OverlayInput::Regions` and requesting one `view()` update only while
+    /// recording with the lab on and the pointer inside the ~8 pt halo.
+    pub(super) fn sync_pointer_hover(&mut self, pointer: Option<(f64, f64)>) -> bool {
+        let Some(pointer) = pointer.filter(|_| self.can_hover_lock()) else {
+            let changed = self.hover.hovered || self.hover.input_mode != rune::OverlayInput::None;
+            self.hover.disarm(self.this.as_ref());
+            if changed {
+                self.animating.store(true, Ordering::Release);
+            }
+            return changed;
+        };
+        let inside = self.pointer_in_hover_halo(pointer);
+        let was_hovered = self.hover.hovered;
+        let want_input = if inside {
+            rune::OverlayInput::Regions
+        } else {
+            rune::OverlayInput::None
+        };
+        let input_changed = self.hover.set_input(want_input, self.this.as_ref());
+        self.hover.hovered = inside;
+        super::hover_lock::set_pointer_over_hud(inside);
+        if inside != was_hovered || input_changed {
+            self.animating.store(true, Ordering::Release);
+            return true;
+        }
+        false
+    }
+
+    fn pointer_in_hover_halo(&self, pointer: (f64, f64)) -> bool {
+        let (Some(placed), Some(drawn)) = (self.placed(), self.drawn.as_ref()) else {
+            return false;
+        };
+        let (wx, wy) = super::hover_lock::screen_to_window(placed.top_left, pointer);
+        let geom = super::hover_lock::WingGeom::compute(
+            drawn,
+            self.layout,
+            true,
+            self.hover.progress(),
+            self.hover.hovered,
+        );
+        super::hover_lock::rect_contains(geom.hover_sensor, wx, wy)
+    }
+
     /// With the HUD hidden, the live text starts where its plate would sit
     /// under the menu bar.
     pub(super) fn place_live_text_without_hud(&self) {
@@ -402,6 +465,11 @@ impl Hud {
         else {
             return;
         };
+        let classic = crate::labs::classic_indicator();
+        if self.was_classic != classic {
+            self.was_classic = classic;
+            self.clear_placement();
+        }
         let tuning = self.model.tuning();
         if tuning.pretend_notch {
             metrics = metrics.pretending_notch();
@@ -409,9 +477,9 @@ impl Hud {
         let (width, height) = WINDOW;
         let content = content(tuning.island_spread);
         // Labs' notch indicator takes any shown position on a notched screen;
-        // Hidden and flat screens leave HUD Lab's placement standing.
+        // Classic indicator draws its own slim bar below the notch instead.
         let ears = hud_placement::notch_placement(
-            crate::labs::notch_indicator(),
+            !classic && crate::labs::notch_indicator(),
             self.position,
             &metrics,
             content,

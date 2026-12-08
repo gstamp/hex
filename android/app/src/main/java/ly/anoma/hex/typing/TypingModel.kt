@@ -7,12 +7,13 @@ import java.io.Reader
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.channels.FileChannel
+import java.util.concurrent.ConcurrentHashMap
 
 /** HXTM v3: sorted letter-code spellings, quantized unigram costs and CSR bigram rows.
  * All large tables stay in the read-only file mapping, including when mapped inside the APK. */
 internal class TypingModel private constructor(private val data: ByteBuffer, val language: String,
                                               private val validWords: ByteBuffer?, list: Reader,
-                                              val capitals: Capitals? = null) : Lexicon {
+                                              val capitals: Capitals? = null, val spellings: Spellings? = null) : Lexicon {
     private fun u8(pos: Int) = data.get(pos).toInt() and 255
     private fun int(pos: Int) = data.getInt(pos)
     val words = int(8)
@@ -99,7 +100,7 @@ internal class TypingModel private constructor(private val data: ByteBuffer, val
     }
     // Binary-search the mapped lexicon. Only the first three levels of boundaries are cached;
     // there is no in-memory copy of the word list.
-    private val shallow = HashMap<Int, IntArray>()
+    private val shallow = ConcurrentHashMap<Int, IntArray>()
     override fun child(lo: Int, hi: Int, depth: Int, c: Int): Long {
         val a: Int; val b: Int
         if (hi - lo == 1) return if (byte(lo, depth) == c) (lo.toLong() shl 32) or hi.toLong() else 0
@@ -175,8 +176,8 @@ internal class TypingModel private constructor(private val data: ByteBuffer, val
     }
     // exp(-cost) for each stored unigram cost byte (cost = byte / 8 nats).
     private val frequency = DoubleArray(256) { kotlin.math.exp(-it / 8.0) }
-    private var wordStart: DoubleArray? = null
-    private var lastContinuation: Pair<String, DoubleArray?>? = null
+    @Volatile private var wordStart: DoubleArray? = null
+    @Volatile private var lastContinuation: Pair<String, DoubleArray?>? = null
     /** How much of the word list's frequency goes on from `prefix` with each letter, by letter code
      * (iOS TypingDecoderModel.continuations): null when no word starts with it, or every one ends
      * there. The word start's, the costliest (every word), and the last prefix's are kept. */
@@ -256,7 +257,7 @@ internal class TypingModel private constructor(private val data: ByteBuffer, val
     private val prefixCache = object : LinkedHashMap<Prefix, IntArray>(96, 0.75f, true) {
         override fun removeEldestEntry(eldest: Map.Entry<Prefix, IntArray>?) = size > 96
     }
-    fun completions(prefix: String, swears: Boolean, previous: Int): IntArray {
+    @Synchronized fun completions(prefix: String, swears: Boolean, previous: Int): IntArray {
         val key = Prefix(prefix, swears, neverSuggest.restrictedContext(previous))
         return prefixCache.getOrPut(key) { rankCompletions(key) }
     }
@@ -278,15 +279,19 @@ internal class TypingModel private constructor(private val data: ByteBuffer, val
     }
     companion object {
         private const val UNCOUNTED = 256
+        private val sharedAssets = HashMap<String, TypingModel>()
+        /** Process-shared read-only asset model, so the keyboard and SpeechModel share one mapping of en.hextm. */
+        @Synchronized fun sharedAsset(assets: AssetManager, language: String): TypingModel =
+            sharedAssets.getOrPut(language) { asset(assets, language) }
         private fun mapped(channel: FileChannel, offset: Long, size: Long): ByteBuffer {
             require(size in 1L..32_000_000L)
             return channel.map(FileChannel.MapMode.READ_ONLY, offset, size).order(ByteOrder.LITTLE_ENDIAN)
         }
-        private fun open(model: ByteBuffer, language: String, valid: ByteBuffer?, list: Reader, capitals: ByteBuffer?): TypingModel {
+        private fun open(model: ByteBuffer, language: String, valid: ByteBuffer?, list: Reader, capitals: ByteBuffer?,
+                         spellings: ByteBuffer?): TypingModel {
             require(model.limit() >= 36 && model.getInt(20) in 1..250)
-            require(valid == null || valid.get(valid.limit() - 1) == 10.toByte())
-            require(capitals == null || capitals.get(capitals.limit() - 1) == 10.toByte())
-            return TypingModel(model, language, valid, list, capitals?.let(::Capitals))
+            for (sidecar in listOfNotNull(valid, capitals, spellings)) require(sidecar.get(sidecar.limit() - 1) == 10.toByte())
+            return TypingModel(model, language, valid, list, capitals?.let(::Capitals), spellings?.let(::Spellings))
         }
         fun asset(assets: AssetManager, language: String): TypingModel {
             fun read(name: String) = assets.openFd("typing/" + name).use { fd ->
@@ -295,16 +300,18 @@ internal class TypingModel private constructor(private val data: ByteBuffer, val
             val names = assets.list("typing").orEmpty()
             val capitals = if (language + ".capitals" in names) read(language + ".capitals") else null
             val valid = if (language + ".valid" in names) read(language + ".valid") else null
+            val spellings = if (language + ".spellings" in names) read(language + ".spellings") else null
             return assets.open("typing/never-suggest.tsv").bufferedReader().use { list ->
-                open(read(language + ".hextm"), language, valid, list, capitals)
+                open(read(language + ".hextm"), language, valid, list, capitals, spellings)
             }
         }
         fun file(file: File, language: String): TypingModel {
             fun read(f: File) = FileInputStream(f).use { mapped(it.channel, 0, f.length()) }
             val valid = File(file.parentFile, language + ".valid").takeIf { it.isFile }?.let(::read)
             val capitals = File(file.parentFile, language + ".capitals").takeIf { it.isFile }?.let(::read)
+            val spellings = File(file.parentFile, language + ".spellings").takeIf { it.isFile }?.let(::read)
             return File(file.parentFile, "never-suggest.tsv").bufferedReader().use { list ->
-                open(read(file), language, valid, list, capitals)
+                open(read(file), language, valid, list, capitals, spellings)
             }
         }
     }

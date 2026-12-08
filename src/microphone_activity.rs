@@ -35,6 +35,11 @@ use objc2_core_foundation::{CFRetained, CFString};
 #[cfg(target_os = "macos")]
 use objc2_foundation::NSString;
 
+mod catalog;
+#[cfg(target_os = "macos")]
+use catalog::is_helper_bundle_id;
+pub(crate) use catalog::{canonical_application_name, canonical_bundle_id_for, is_browser_id};
+
 #[cfg(target_os = "linux")]
 #[path = "microphone_activity/linux.rs"]
 mod os;
@@ -50,8 +55,8 @@ pub use os::active_microphone_applications;
 pub(crate) use os::application_running_output;
 #[cfg(target_os = "windows")]
 pub(crate) use os::{
-    EndpointSessions, RunningProcess, active_endpoint_sessions, application_pid,
-    capturable_application, process_application, process_canonical_bundle_id, running_processes,
+    EndpointSessions, RunningProcess, active_endpoint_sessions, capturable_application,
+    process_application, process_canonical_bundle_id, resolve_application_pid, running_processes,
 };
 #[cfg(target_os = "linux")]
 pub(crate) use os::{PlayingApplication, playing_applications};
@@ -94,26 +99,6 @@ fn deduplicated(
     applications.sort_by(|left, right| left.dedup_key().cmp(right.dedup_key()));
     applications.dedup_by(|left, right| left.dedup_key() == right.dedup_key());
     applications
-}
-
-/// Whether a canonical bundle ID is a browser Hex reads pages from.
-pub(crate) fn is_browser_id(canonical_bundle_id: Option<&str>) -> bool {
-    matches!(
-        canonical_bundle_id,
-        Some(
-            "com.google.Chrome"
-                | "com.brave.Browser"
-                | "com.apple.Safari"
-                | "org.mozilla.firefox"
-                | "com.microsoft.edgemac"
-                | "company.thebrowser.Browser"
-                | "com.vivaldi.Vivaldi"
-                | "net.imput.helium"
-                | "com.ardia.browser"
-                | "app.zen-browser.zen"
-                | "at.studio.AsideBrowser"
-        )
-    )
 }
 
 /// One of the browsers Hex knows, or one of their audio helpers.
@@ -210,8 +195,7 @@ pub(crate) fn application_running_output(canonical_bundle_id: &str) -> Result<bo
         Ok(process_objects.into_iter().any(|process_object| {
             property_value::<u32>(process_object, kAudioProcessPropertyIsRunningOutput)
                 .is_ok_and(|running| running != 0)
-                && property_cf_string(process_object, kAudioProcessPropertyBundleID)
-                    .is_some_and(|bundle_id| is_process_of(&bundle_id, canonical_bundle_id))
+                && audio_process_is_application(process_object, canonical_bundle_id)
         }))
     })
 }
@@ -279,6 +263,30 @@ pub(crate) fn app_output_running(id: &str) -> Option<bool> {
             .iter()
             .any(|process| process.id == id && process.running_output)
     })
+}
+
+#[cfg(target_os = "macos")]
+/// Whether any Core Audio process other than Hex reports active output right
+/// now, including CLI tools and daemons without a bundle identifier. `None`
+/// when Core Audio's process list cannot be read.
+pub(crate) fn any_other_process_running_output() -> Option<bool> {
+    let own_pid = std::process::id() as i32;
+    let process_objects = property_vec::<AudioObjectID>(
+        kAudioObjectSystemObject as AudioObjectID,
+        kAudioHardwarePropertyProcessObjectList,
+    )
+    .ok()?;
+    for process_object in process_objects {
+        if property_value::<i32>(process_object, kAudioProcessPropertyPID).ok() == Some(own_pid) {
+            continue;
+        }
+        if property_value::<u32>(process_object, kAudioProcessPropertyIsRunningOutput)
+            .is_ok_and(|running| running != 0)
+        {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 #[cfg(target_os = "macos")]
@@ -387,8 +395,7 @@ pub(crate) fn application_input_devices(canonical_bundle_id: &str) -> Result<Vec
             let recording =
                 property_value::<u32>(process_object, kAudioProcessPropertyIsRunningInput)
                     .is_ok_and(|running| running != 0)
-                    && property_cf_string(process_object, kAudioProcessPropertyBundleID)
-                        .is_some_and(|bundle_id| is_process_of(&bundle_id, canonical_bundle_id));
+                    && audio_process_is_application(process_object, canonical_bundle_id);
             if !recording {
                 continue;
             }
@@ -532,199 +539,56 @@ pub(crate) fn input_recorders(uid: &str) -> Result<Vec<i32>> {
     })
 }
 
+#[cfg(target_os = "macos")]
+static CALL_HOST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Keep a shared call daemon attached to its host across focus changes.
+#[cfg(target_os = "macos")]
+fn call_host_bundle() -> Option<String> {
+    let mut host = CALL_HOST.lock().unwrap_or_else(|e| e.into_inner());
+    if host
+        .as_deref()
+        .is_some_and(|id| running_application_by_bundle_id(id).is_none())
+    {
+        *host = None;
+    }
+    host.get_or_insert_with(|| {
+        frontmost_bundle_id()
+            .filter(|id| matches!(id.as_str(), FACETIME_BUNDLE_ID | PHONE_BUNDLE_ID))
+            .unwrap_or_else(|| FACETIME_BUNDLE_ID.into())
+    });
+    host.clone()
+}
+
+#[cfg(target_os = "macos")]
+fn audio_process_is_application(object: AudioObjectID, expected: &str) -> bool {
+    let bundle = property_cf_string(object, kAudioProcessPropertyBundleID);
+    if bundle
+        .as_deref()
+        .is_some_and(|bundle| is_process_of(bundle, expected))
+    {
+        return true;
+    }
+    let Ok(pid) = property_value::<i32>(object, kAudioProcessPropertyPID) else {
+        return false;
+    };
+    resolve_application_with_frontmost(
+        pid,
+        bundle,
+        running_application_info,
+        parent_pid,
+        running_application_by_bundle_id,
+        call_host_bundle,
+    )
+    .is_some_and(|app| app.canonical_bundle_id() == Some(expected))
+}
+
 /// Whether the Core Audio process `bundle_id` belongs to the app
 /// `canonical_bundle_id`: the app itself or one of its helpers, such as the
 /// browser helper that holds the microphone for a Meet tab.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn is_process_of(bundle_id: &str, canonical_bundle_id: &str) -> bool {
     canonical_bundle_id_for(bundle_id, None) == Some(canonical_bundle_id)
-}
-
-/// Linux and Windows executables (lowercase, without `.exe`) by the bundle
-/// identifier of the same app on macOS.
-const EXECUTABLES: [(&str, &str); 47] = [
-    // Discord and its Canary and PTB builds, on Windows and Linux (the
-    // Flatpak runs the same binary).
-    ("discord", "com.hnc.Discord"),
-    ("discordcanary", "com.hnc.Discord"),
-    ("discordptb", "com.hnc.Discord"),
-    ("discord-canary", "com.hnc.Discord"),
-    ("discord-ptb", "com.hnc.Discord"),
-    ("com.discordapp.discord", "com.hnc.Discord"),
-    // Gather for Windows.
-    ("gather", "com.gather.GatherV2"),
-    ("gatherv2", "com.gather.GatherV2"),
-    // WhatsApp for Windows, before and after its WinUI rewrite.
-    ("whatsapp", "net.whatsapp.WhatsApp"),
-    ("whatsapp.root", "net.whatsapp.WhatsApp"),
-    // The apps Hex knows beyond the common ones.
-    ("signal", "org.whispersystems.signal-desktop"),
-    ("signal-desktop", "org.whispersystems.signal-desktop"),
-    ("telegram", "ru.keepcoder.Telegram"),
-    ("telegram-desktop", "ru.keepcoder.Telegram"),
-    ("element", "im.riot.app"),
-    ("element-desktop", "im.riot.app"),
-    ("webex", "com.webex.meetingmanager"),
-    // The Webex app's multiprocess host on Windows (Cisco's executable list).
-    ("ciscocollabhost", "com.webex.meetingmanager"),
-    ("wechat", "com.tencent.xinWeChat"),
-    ("weixin", "com.tencent.xinWeChat"),
-    ("line", "jp.naver.line.mac"),
-    ("zoom", "us.zoom.xos"),
-    ("ms-teams", "com.microsoft.teams2"),
-    ("teams", "com.microsoft.teams2"),
-    ("teams-for-linux", "com.microsoft.teams2"),
-    ("slack", "com.tinyspeck.slackmacgap"),
-    ("chrome", "com.google.Chrome"),
-    ("google-chrome", "com.google.Chrome"),
-    ("google-chrome-stable", "com.google.Chrome"),
-    ("chromium", "com.google.Chrome"),
-    ("chromium-browser", "com.google.Chrome"),
-    ("brave", "com.brave.Browser"),
-    ("brave-browser", "com.brave.Browser"),
-    ("helium", "net.imput.helium"),
-    ("helium-browser", "net.imput.helium"),
-    ("firefox", "org.mozilla.firefox"),
-    ("firefox-bin", "org.mozilla.firefox"),
-    ("firefox-esr", "org.mozilla.firefox"),
-    // Zen is Firefox-based. Its Flatpak and tarball launcher run `zen`, the
-    // tarball's binary is `zen-bin`, and every content process keeps the same
-    // executable, so the microphone's binary names the browser.
-    ("zen", "app.zen-browser.zen"),
-    ("zen-bin", "app.zen-browser.zen"),
-    ("msedge", "com.microsoft.edgemac"),
-    ("microsoft-edge", "com.microsoft.edgemac"),
-    ("microsoft-edge-stable", "com.microsoft.edgemac"),
-    // Vivaldi, its web apps (PWAs) included: they run in the same process.
-    ("vivaldi", "com.vivaldi.Vivaldi"),
-    ("vivaldi-bin", "com.vivaldi.Vivaldi"),
-    ("vivaldi-stable", "com.vivaldi.Vivaldi"),
-    ("vivaldi-snapshot", "com.vivaldi.Vivaldi"),
-];
-
-pub(crate) fn canonical_bundle_id_for(bundle_id: &str, name: Option<&str>) -> Option<&'static str> {
-    let bundle = bundle_id.to_ascii_lowercase();
-    let executable = bundle.strip_suffix(".exe").unwrap_or(&bundle);
-    if let Some((_, canonical)) = EXECUTABLES.iter().find(|(known, _)| *known == executable) {
-        return Some(canonical);
-    }
-    if bundle == "com.apple.webkit.gpu" {
-        return name
-            .is_some_and(|name| name.to_ascii_lowercase().starts_with("safari"))
-            .then_some("com.apple.Safari");
-    }
-    [
-        ("us.zoom.xos", "us.zoom.xos"),
-        ("us.zoom.cpthost", "us.zoom.xos"),
-        ("us.zoom.caphost", "us.zoom.xos"),
-        ("us.zoom.aomhost", "us.zoom.xos"),
-        ("us.zoom.zoomcefhelper", "us.zoom.xos"),
-        ("us.zoom.zccimeetinghost", "us.zoom.xos"),
-        ("us.zoom.zoomphone", "us.zoom.xos"),
-        ("us.zoom.zoomhybridconf", "us.zoom.xos"),
-        ("com.microsoft.teams2", "com.microsoft.teams2"),
-        ("com.microsoft.teams", "com.microsoft.teams2"),
-        ("com.tinyspeck.slackmacgap", "com.tinyspeck.slackmacgap"),
-        ("com.apple.facetime", "com.apple.FaceTime"),
-        // The native (Catalyst) app, and the older Electron one.
-        ("net.whatsapp.whatsapp", "net.whatsapp.WhatsApp"),
-        ("desktop.whatsapp", "net.whatsapp.WhatsApp"),
-        // Gather V2 and its Electron helpers, and Gather V1.
-        ("com.gather.gatherv2", "com.gather.GatherV2"),
-        ("com.gather.gather", "com.gather.GatherV2"),
-        // Discord and its helpers, and its Canary and PTB builds.
-        ("com.hnc.discord", "com.hnc.Discord"),
-        ("com.hnc.discordcanary", "com.hnc.Discord"),
-        ("com.hnc.discordptb", "com.hnc.Discord"),
-        // The apps Hex knows beyond the common ones, their Electron helpers and
-        // alternative bundle IDs included.
-        (
-            "org.whispersystems.signal-desktop",
-            "org.whispersystems.signal-desktop",
-        ),
-        ("ru.keepcoder.telegram", "ru.keepcoder.Telegram"),
-        ("com.tdesktop.telegram", "ru.keepcoder.Telegram"),
-        ("org.telegram.desktop", "ru.keepcoder.Telegram"),
-        ("com.tencent.xinwechat", "com.tencent.xinWeChat"),
-        ("jp.naver.line.mac", "jp.naver.line.mac"),
-        ("com.webex.meetingmanager", "com.webex.meetingmanager"),
-        ("com.cisco.webexmeetingsapp", "com.webex.meetingmanager"),
-        // The current Webex app uses Spark's bundle id, helpers included.
-        ("cisco-systems.spark", "com.webex.meetingmanager"),
-        ("im.riot.app", "im.riot.app"),
-        ("com.apple.mobilephone", "com.apple.mobilephone"),
-        ("com.google.chrome", "com.google.Chrome"),
-        ("at.studio.asidebrowser", "at.studio.AsideBrowser"),
-        ("com.brave.browser", "com.brave.Browser"),
-        ("com.apple.safari", "com.apple.Safari"),
-        ("org.mozilla.firefox", "org.mozilla.firefox"),
-        ("org.mozilla.plugincontainer", "org.mozilla.firefox"),
-        ("com.microsoft.edgemac", "com.microsoft.edgemac"),
-        ("company.thebrowser.browser", "company.thebrowser.Browser"),
-        ("com.vivaldi.vivaldi", "com.vivaldi.Vivaldi"),
-        ("net.imput.helium", "net.imput.helium"),
-        // Ardia's Chromium audio service reports `com.ardia.browser.helper`.
-        ("com.ardia.browser", "com.ardia.browser"),
-        // Zen is Firefox-based: its main process and its helpers, which are
-        // `app.zen-browser.*` rather than `org.mozilla.*`.
-        ("app.zen-browser", "app.zen-browser.zen"),
-    ]
-    .iter()
-    .find_map(|(prefix, canonical)| {
-        bundle
-            .strip_prefix(prefix)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-            .then_some(*canonical)
-    })
-}
-
-pub(crate) fn canonical_application_name(canonical_bundle_id: &str) -> Option<&'static str> {
-    match canonical_bundle_id {
-        "us.zoom.xos" => Some("zoom.us"),
-        "com.microsoft.teams2" => Some("Microsoft Teams"),
-        "com.tinyspeck.slackmacgap" => Some("Slack"),
-        "com.apple.FaceTime" => Some("FaceTime"),
-        "net.whatsapp.WhatsApp" => Some("WhatsApp"),
-        "com.gather.GatherV2" => Some("Gather"),
-        "com.hnc.Discord" => Some("Discord"),
-        "org.whispersystems.signal-desktop" => Some("Signal"),
-        "ru.keepcoder.Telegram" => Some("Telegram"),
-        "com.tencent.xinWeChat" => Some("WeChat"),
-        "jp.naver.line.mac" => Some("LINE"),
-        "com.webex.meetingmanager" => Some("Webex"),
-        "im.riot.app" => Some("Element"),
-        "com.apple.mobilephone" => Some("Phone"),
-        "at.studio.AsideBrowser" => Some("Aside"),
-        "com.google.Chrome" => Some("Google Chrome"),
-        "com.brave.Browser" => Some("Brave Browser"),
-        "com.apple.Safari" => Some("Safari"),
-        "org.mozilla.firefox" => Some("Firefox"),
-        "com.microsoft.edgemac" => Some("Microsoft Edge"),
-        "company.thebrowser.Browser" => Some("Arc"),
-        "com.vivaldi.Vivaldi" => Some("Vivaldi"),
-        "net.imput.helium" => Some("Helium"),
-        "com.ardia.browser" => Some("Ardia"),
-        "app.zen-browser.zen" => Some("Zen"),
-        _ => None,
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn is_helper_bundle_id(bundle_id: &str) -> bool {
-    let lower = bundle_id.to_ascii_lowercase();
-    lower.ends_with(".helper")
-        || lower.contains(".helper.")
-        || matches!(
-            lower.as_str(),
-            "com.apple.webkit.gpu"
-                | "us.zoom.cpthost"
-                | "us.zoom.caphost"
-                | "us.zoom.aomhost"
-                | "us.zoom.zoomcefhelper"
-                | "us.zoom.zccimeetinghost"
-                | "org.mozilla.plugincontainer"
-                | "app.zen-browser.plugincontainer"
-        )
 }
 
 #[cfg(target_os = "macos")]
@@ -745,12 +609,36 @@ fn display_name(bundle_id: &str, localized_name: Option<String>) -> String {
 }
 
 #[cfg(target_os = "macos")]
+const FACETIME_BUNDLE_ID: &str = "com.apple.FaceTime";
+#[cfg(target_os = "macos")]
+const PHONE_BUNDLE_ID: &str = "com.apple.mobilephone";
+
+#[cfg(all(test, target_os = "macos"))]
 fn resolve_application_with(
+    pid: i32,
+    audio_bundle_id: Option<String>,
+    lookup_running_app: impl FnMut(i32) -> Option<(String, Option<String>)>,
+    lookup_parent_pid: impl FnMut(i32) -> Option<i32>,
+    lookup_running_by_bundle: impl FnMut(&str) -> Option<(i32, String)>,
+) -> Option<ActiveMicrophoneApplication> {
+    resolve_application_with_frontmost(
+        pid,
+        audio_bundle_id,
+        lookup_running_app,
+        lookup_parent_pid,
+        lookup_running_by_bundle,
+        || None,
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_application_with_frontmost(
     pid: i32,
     audio_bundle_id: Option<String>,
     mut lookup_running_app: impl FnMut(i32) -> Option<(String, Option<String>)>,
     mut lookup_parent_pid: impl FnMut(i32) -> Option<i32>,
     mut lookup_running_by_bundle: impl FnMut(&str) -> Option<(i32, String)>,
+    lookup_frontmost_bundle: impl FnOnce() -> Option<String>,
 ) -> Option<ActiveMicrophoneApplication> {
     let direct = lookup_running_app(pid);
     if let Some((ref bundle_id, ref name)) = direct
@@ -791,12 +679,30 @@ fn resolve_application_with(
         current_pid = parent;
     }
 
+    // FaceTime and the Phone app (Wi-Fi Calling, calls relayed from iPhone)
+    // both run call audio through `avconferenced`. Attribute it to whichever
+    // of them is running, preferring the frontmost one when both are.
     if audio_bundle_id.as_deref() == Some("com.apple.avconferenced") {
-        let (facetime_pid, facetime_name) = lookup_running_by_bundle("com.apple.FaceTime")?;
+        let facetime = lookup_running_by_bundle(FACETIME_BUNDLE_ID);
+        let phone = lookup_running_by_bundle(PHONE_BUNDLE_ID);
+        let (bundle_id, (host_pid, host_name)) = match (facetime, phone) {
+            (Some(facetime), Some(phone)) => {
+                if lookup_frontmost_bundle()
+                    .is_some_and(|front| front.eq_ignore_ascii_case(PHONE_BUNDLE_ID))
+                {
+                    (PHONE_BUNDLE_ID, phone)
+                } else {
+                    (FACETIME_BUNDLE_ID, facetime)
+                }
+            }
+            (Some(facetime), None) => (FACETIME_BUNDLE_ID, facetime),
+            (None, Some(phone)) => (PHONE_BUNDLE_ID, phone),
+            (None, None) => return None,
+        };
         return Some(ActiveMicrophoneApplication {
-            pid: facetime_pid,
-            bundle_id: "com.apple.FaceTime".into(),
-            name: facetime_name,
+            pid: host_pid,
+            bundle_id: bundle_id.into(),
+            name: host_name,
         });
     }
 
@@ -851,6 +757,34 @@ pub(crate) fn running_application_by_bundle_id(bundle_id: &str) -> Option<(i32, 
     Some((pid, name))
 }
 
+/// The processes of a browser's installed web apps (Chrome's app shims,
+/// `com.google.Chrome.app.<id>`), which show an app's windows apart from the
+/// browser's own (#3417).
+#[cfg(target_os = "macos")]
+pub(crate) fn web_app_pids(browser_bundle_id: &str) -> Vec<i32> {
+    let prefix = format!("{browser_bundle_id}.app.");
+    objc2::rc::autoreleasepool(|_| {
+        objc2_app_kit::NSWorkspace::sharedWorkspace()
+            .runningApplications()
+            .iter()
+            .filter(|application| {
+                application
+                    .bundleIdentifier()
+                    .is_some_and(|id| id.to_string().starts_with(&prefix))
+            })
+            .map(|application| application.processIdentifier())
+            .collect()
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn frontmost_bundle_id() -> Option<String> {
+    objc2::rc::autoreleasepool(|_| {
+        let application = objc2_app_kit::NSWorkspace::sharedWorkspace().frontmostApplication()?;
+        Some(application.bundleIdentifier()?.to_string())
+    })
+}
+
 #[cfg(target_os = "macos")]
 fn parent_pid(pid: i32) -> Option<i32> {
     if pid <= 1 {
@@ -898,7 +832,20 @@ fn inspect_microphone_applications(
         kAudioHardwarePropertyProcessObjectList,
     )?;
     let mut applications = Vec::new();
+    let mut shared_call_active = false;
     for process_object in process_objects {
+        let shared = property_cf_string(process_object, kAudioProcessPropertyBundleID).as_deref()
+            == Some("com.apple.avconferenced");
+        if shared {
+            shared_call_active |= [
+                kAudioProcessPropertyIsRunningInput,
+                kAudioProcessPropertyIsRunningOutput,
+            ]
+            .into_iter()
+            .any(|property| {
+                property_value::<u32>(process_object, property).map_or(true, |running| running != 0)
+            });
+        }
         let Ok(is_running_input) =
             property_value::<u32>(process_object, kAudioProcessPropertyIsRunningInput)
         else {
@@ -920,16 +867,24 @@ fn inspect_microphone_applications(
             continue;
         };
         let audio_bundle_id = property_cf_string(process_object, kAudioProcessPropertyBundleID);
-        let Some(application) = resolve_application_with(
+        let Some(application) = resolve_application_with_frontmost(
             pid,
             audio_bundle_id,
             running_application_info,
             parent_pid,
             running_application_by_bundle_id,
+            call_host_bundle,
         ) else {
             continue;
         };
+        if shared {
+            *CALL_HOST.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(application.bundle_id.clone());
+        }
         applications.push(application);
+    }
+    if !shared_call_active {
+        *CALL_HOST.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
     Ok(deduplicated(applications))
 }
@@ -1200,6 +1155,38 @@ mod tests {
             }
         );
         assert_eq!(zoom.canonical_bundle_id(), Some("us.zoom.xos"));
+
+        // Hyphenated and foreign-namespace helpers resolve to their host apps.
+        let dingtalk = resolve_application_with(
+            9110,
+            Some("com.alibaba.DingTalk-Helper".into()),
+            |_| {
+                Some((
+                    "com.alibaba.DingTalk-Helper".into(),
+                    Some("DingTalk Helper".into()),
+                ))
+            },
+            |_| None,
+            |bundle| (bundle == "com.alibaba.DingTalkMac").then_some((9100, "DingTalk".into())),
+        )
+        .unwrap();
+        assert_eq!(
+            dingtalk.canonical_bundle_id(),
+            Some("com.alibaba.DingTalkMac")
+        );
+        assert_eq!(dingtalk.name, "DingTalk");
+
+        let feishu = resolve_application_with(
+            9210,
+            Some("com.bytedance.lark.helper".into()),
+            |_| None,
+            |pid| (pid == 9210).then_some(9200),
+            |_| None,
+        );
+        assert_eq!(
+            feishu.unwrap().canonical_bundle_id(),
+            Some("com.electron.lark")
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -1257,6 +1244,48 @@ mod tests {
                 |_| None,
             )
             .is_none()
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn attributes_avconferenced_to_phone_when_phone_hosts_the_call() {
+        let running = |facetime: bool| {
+            move |bundle: &str| match bundle {
+                "com.apple.mobilephone" => Some((8200, "Phone".to_string())),
+                "com.apple.FaceTime" if facetime => Some((8000, "FaceTime".to_string())),
+                _ => None,
+            }
+        };
+        let resolve = |facetime: bool, front: Option<&str>| {
+            resolve_application_with_frontmost(
+                8100,
+                Some("com.apple.avconferenced".into()),
+                |_| None,
+                |_| None,
+                running(facetime),
+                || front.map(str::to_string),
+            )
+            .unwrap()
+        };
+
+        let phone_only = resolve(false, None);
+        assert_eq!(
+            phone_only.canonical_bundle_id(),
+            Some("com.apple.mobilephone")
+        );
+        assert_eq!((phone_only.pid, phone_only.name.as_str()), (8200, "Phone"));
+
+        let both_phone_front = resolve(true, Some("com.apple.mobilephone"));
+        assert_eq!(
+            both_phone_front.canonical_bundle_id(),
+            Some("com.apple.mobilephone")
+        );
+
+        let both_other_front = resolve(true, Some("com.apple.Safari"));
+        assert_eq!(
+            both_other_front.canonical_bundle_id(),
+            Some("com.apple.FaceTime")
         );
     }
 
@@ -1431,6 +1460,7 @@ mod tests {
         assert!(browser_bundle("net.imput.helium.helper", None));
         assert!(browser_bundle("com.ardia.browser.helper", None));
         assert!(browser_bundle("at.studio.AsideBrowser.helper", None));
+        assert!(browser_bundle("company.thebrowser.dia.helper", None));
         assert!(browser_bundle("app.zen-browser.zen", None));
         assert!(browser_bundle("app.zen-browser.plugincontainer", None));
         assert!(browser_bundle(
@@ -1504,7 +1534,18 @@ mod tests {
                 Some("company.thebrowser.Browser"),
                 true,
             ),
-            ("company.thebrowser.dia", "Dia", None, false),
+            (
+                "company.thebrowser.dia",
+                "Dia",
+                Some("company.thebrowser.dia"),
+                true,
+            ),
+            (
+                "company.thebrowser.dia.helper",
+                "Dia Helper",
+                Some("company.thebrowser.dia"),
+                true,
+            ),
             (
                 "at.studio.AsideBrowser",
                 "Aside",
@@ -1659,6 +1700,13 @@ mod tests {
             ("WeChat.exe", "com.tencent.xinWeChat"),
             ("Weixin.exe", "com.tencent.xinWeChat"),
             ("LINE.exe", "jp.naver.line.mac"),
+            ("app.tuple.app", "app.tuple.app"),
+            ("app.tuple.app.helper.Renderer", "app.tuple.app"),
+            ("app.tuple.app-Triggers", "app.tuple.app"),
+            ("app.tuple.sidekick", "app.tuple.app"),
+            ("app.tuple.webcam-capturer", "app.tuple.app"),
+            ("Tuple.exe", "app.tuple.app"),
+            ("tuple", "app.tuple.app"),
         ] {
             assert_eq!(
                 canonical_bundle_id_for(bundle_id, None),
@@ -1674,6 +1722,7 @@ mod tests {
             canonical_application_name("jp.naver.line.mac"),
             Some("LINE")
         );
+        assert_eq!(canonical_application_name("app.tuple.app"), Some("Tuple"));
         let signal = ActiveMicrophoneApplication {
             pid: 7,
             bundle_id: "org.whispersystems.signal-desktop".into(),

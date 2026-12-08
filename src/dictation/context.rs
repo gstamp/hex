@@ -28,6 +28,8 @@ use objc2_app_kit::NSWorkspace;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ContextSnapshot {
+    /// The model that actually transcribed this clip; never read from mutable settings.
+    pub transcription_model: Option<crate::transcription::models::TranscriptionModelId>,
     pub application: Option<String>,
     pub browser_url: Option<Url>,
     pub window_title: Option<String>,
@@ -105,6 +107,7 @@ pub struct ContextMonitor {
     /// Wakes the worker for a refresh; one pending request is enough.
     refreshes: SyncSender<()>,
     requested: Arc<AtomicU64>,
+    #[cfg(test)]
     completed: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
 }
@@ -181,8 +184,30 @@ impl ContextMonitor {
     /// Whether the refresh `ticket` completed: its snapshot is queued or was
     /// already delivered. A refresh whose snapshot the one-slot channel
     /// held back isn't complete until it is delivered.
+    #[cfg(test)]
     pub fn refreshed_since(&self, ticket: u64) -> bool {
         self.completed.load(Ordering::Acquire) >= ticket
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scripted_for_test(
+        application: &'static str,
+        pid: i32,
+        mut page: impl FnMut() -> Option<Url> + Send + 'static,
+        poll_interval: Duration,
+    ) -> Self {
+        Self::start_with_capture(
+            move || {
+                Ok(Frontmost {
+                    application: Some(application.into()),
+                    pid,
+                    scripted: true,
+                    ..Frontmost::default()
+                })
+            },
+            move |_| page(),
+            poll_interval,
+        )
     }
 
     /// Starts the polling thread over an injected cheap frontmost read and
@@ -276,6 +301,7 @@ impl ContextMonitor {
             updates,
             refreshes,
             requested,
+            #[cfg(test)]
             completed,
             stop,
         }
@@ -284,6 +310,7 @@ impl ContextMonitor {
 
 fn snapshot_of(front: &Frontmost, page: Option<Url>) -> ContextSnapshot {
     ContextSnapshot {
+        transcription_model: None,
         application: front.application.clone(),
         browser_url: page.or_else(|| front.page.clone()),
         window_title: front.window_title.clone(),
@@ -332,40 +359,53 @@ impl ContextSnapshot {
     #[cfg(target_os = "macos")]
     pub fn capture_for_meeting(canonical_bundle_id: &str) -> Result<Self> {
         if let Some(browser) = ScriptableBrowser::from_bundle_id(canonical_bundle_id) {
-            match browser.meeting_tab() {
-                Ok(Some((browser_url, window_title))) => {
-                    return Ok(Self {
-                        application: Some(browser.name.into()),
-                        browser_url: Some(browser_url),
-                        window_title,
-                        input_revision: None,
-                        screen_terms: Vec::new(),
-                        caret_text: None,
-                        bundle_name: None,
-                    });
-                }
-                Ok(None) => {}
-                Err(error) => browser.warn_once(&error),
-            }
-            // The dictionary didn't answer (Automation not allowed, a
-            // browser whose script fails): read the page from the browser's
-            // own web area through Accessibility, even behind another app.
+            let front = browser.meeting_tab().unwrap_or_else(|error| {
+                browser.warn_once(&error);
+                None
+            });
             let pid = autoreleasepool(|_| {
                 crate::microphone_activity::running_application_by_bundle_id(browser.bundle_id)
                     .map(|(pid, _)| pid)
             });
+            let pages = || {
+                pid.map(|pid| {
+                    crate::accessibility::browser_and_web_app_pages(pid, browser.bundle_id)
+                })
+                .unwrap_or_default()
+            };
+            // The front tab is a normal window's, never an installed web
+            // app's (Google Meet's), so a call another window shows outranks
+            // it (#3417).
+            if let Some(front) = front {
+                let (browser_url, window_title) =
+                    crate::meeting::detection::front_tab_or_call_page(front, pages);
+                return Ok(Self {
+                    transcription_model: None,
+                    application: Some(browser.name.into()),
+                    browser_url,
+                    window_title,
+                    input_revision: None,
+                    screen_terms: Vec::new(),
+                    caret_text: None,
+                    bundle_name: None,
+                });
+            }
+            // The dictionary didn't answer (Automation not allowed, a
+            // browser whose script fails): read the page from the browser's
+            // own web area through Accessibility, even behind another app.
             // Chromium browsers behind another app expose no focused element,
             // and Arc's chrome sits between its windows and the page, so every
             // window's web areas and titles are read (`browser_page`), and a
             // Meet tab's title still names the call when no address does
             // (#827, #831). The browser's own window is reported rather than
             // the app in front.
-            if let Some(pid) = pid {
-                let pages = crate::accessibility::browser_pages(pid);
+            if pid.is_some() {
+                let pages = pages();
                 // A call's tab title outranks another tab's address; the
                 // rule is shared with Windows (`detection::call_page`).
                 let (url, title) = crate::meeting::detection::call_page(&pages);
                 return Ok(Self {
+                    transcription_model: None,
                     application: Some(browser.name.into()),
                     browser_url: url,
                     window_title: title,
@@ -415,6 +455,7 @@ impl ContextSnapshot {
             .any(|current| application_names_equal(current, application))
     }
 
+    #[cfg(debug_assertions)]
     pub fn label(&self) -> String {
         match (&self.application, self.browser_host()) {
             (Some(application), Some(host)) => format!("{application} · {host}"),
@@ -647,6 +688,7 @@ const SCRIPTABLE_BROWSERS: &[ScriptableBrowser] = browsers![
     ("com.operasoftware.Opera", "Opera", Chromium),
     ("com.vivaldi.Vivaldi", "Vivaldi", Chromium),
     ("company.thebrowser.Browser", "Arc", Chromium),
+    ("company.thebrowser.dia", "Dia", Chromium),
     ("net.imput.helium", "Helium", Chromium),
     ("org.chromium.Chromium", "Chromium", Chromium),
 ];
@@ -1084,6 +1126,10 @@ mod tests {
         assert_eq!(
             ScriptableBrowser::from_bundle_id("at.studio.AsideBrowser").map(|browser| browser.name),
             Some("Aside")
+        );
+        assert_eq!(
+            ScriptableBrowser::from_bundle_id("company.thebrowser.dia").map(|browser| browser.name),
+            Some("Dia")
         );
         assert_eq!(
             ScriptableBrowser::from_bundle_id("com.google.Chrome").map(|browser| browser.name),

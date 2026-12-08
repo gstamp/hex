@@ -4,12 +4,7 @@ use std::fs;
 use std::sync::atomic::AtomicUsize;
 
 fn entry(source: MeetingSource, start_ms: u64, text: &str) -> TranscriptEntry {
-    TranscriptEntry {
-        source,
-        start_ms,
-        end_ms: start_ms + 5_000,
-        text: text.into(),
-    }
+    TranscriptEntry::new(source, start_ms, start_ms + 5_000, text)
 }
 
 /// One line every 30 s, alternating speakers so each is its own turn: the
@@ -203,11 +198,15 @@ fn the_prompt_names_the_current_chapter_terms_and_only_new_lines() {
 
 #[test]
 fn chapter_prompts_keep_the_transcripts_language() {
-    assert!(INSTRUCTIONS.contains(
-        "You MUST name chapters and write their summaries in the language spoken in the transcript"
-    ));
-    assert!(INSTRUCTIONS.contains("even though these instructions are in English"));
-    assert!(INSTRUCTIONS.contains("never translate them"));
+    assert!(
+        INSTRUCTIONS.contains(
+            "Write the chapter title and summary in the same language as the transcript."
+        )
+    );
+    assert!(!INSTRUCTIONS.contains("these instructions are in English"));
+    assert!(!INSTRUCTIONS.contains("never translate"));
+    assert!(INSTRUCTIONS.contains("State the topic directly"));
+    assert!(INSTRUCTIONS.contains("never describe the transcript"));
     assert!(
         REFINE_INSTRUCTIONS
             .contains("The transcript may be in a language other than English; that never changes")
@@ -401,8 +400,7 @@ fn the_boundary_pass_fails_only_when_every_call_does() {
     assert_eq!(starts(&partly), [0, 180_000, 360_000]);
     assert_eq!((partly.moved, partly.calls), (1, 2));
     // Past the deadline, or with one chapter, nothing is asked.
-    let late = refine_with(&live, Duration::ZERO, Vec::new()).unwrap();
-    assert_eq!((late.chapters.as_slice(), late.calls), (live.as_slice(), 0));
+    assert!(refine_with(&live, Duration::ZERO, Vec::new()).is_err());
     let single = refine_with(&live[..1], Duration::from_secs(1), Vec::new()).unwrap();
     assert_eq!((single.moved, single.calls, single.prompt_chars), (0, 0, 0));
 }
@@ -578,7 +576,7 @@ fn a_section_holds_its_chapters_turns_as_markdown() {
         section_markdown(
             &chapters[0],
             &chapter_entries(&entries, &chapters, 0),
-            false
+            Labels::default()
         ),
         "## Image storage\n\nWhere images live.\n\n**Them** · 00:00\nWhere do images live?\n\n**You** · 01:00\nIn the bucket."
     );
@@ -586,12 +584,16 @@ fn a_section_holds_its_chapters_turns_as_markdown() {
         section_markdown(
             &chapters[1],
             &chapter_entries(&entries, &chapters, 1),
-            false
+            Labels::default()
         ),
         "## Motion lint\n\n**Them** · 03:20\nNow the lint rules.\n\n**You** · 03:50\nThey flag snaps."
     );
     assert_eq!(
-        section_markdown(&chapters[1], &chapter_entries(&entries, &chapters, 1), true),
+        section_markdown(
+            &chapters[1],
+            &chapter_entries(&entries, &chapters, 1),
+            Labels::imported(&crate::meeting::Speakers::default())
+        ),
         "## Motion lint\n\n**Speaker** · 03:20\nNow the lint rules.\n\n**Speaker** · 03:50\nThey flag snaps."
     );
 }

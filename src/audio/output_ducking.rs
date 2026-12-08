@@ -97,6 +97,13 @@ fn run<V: Volume>(
     ramp.retarget(Some(factor));
     let started = Instant::now();
     loop {
+        // Once the lowering ramp has settled, `tick` is a no-op; block on the
+        // channel until restore instead of waking every ~16-31 ms for the whole
+        // dictation or capture.
+        if ramp.settled {
+            let _ = receiver.recv();
+            break;
+        }
         match receiver.recv_timeout(TICK) {
             Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {
@@ -118,9 +125,14 @@ fn run<V: Volume>(
     drop(report);
     ramp.retarget(None);
     let started = Instant::now();
+    #[cfg(windows)]
+    let timer = HighResTimer::new();
     while !ramp.finished {
         ramp.tick(started.elapsed().as_secs_f32());
         if !ramp.finished {
+            #[cfg(windows)]
+            timer.sleep(TICK);
+            #[cfg(not(windows))]
             thread::sleep(TICK);
         }
     }
@@ -138,6 +150,66 @@ struct Ramp<V: Volume> {
     /// The full lowering target was written at least once. This is when the
     /// output actually dropped, whatever the readback says afterwards.
     lowered: bool,
+}
+
+/// High-resolution waitable timer so the short 120 ms / 1 s volume ramp steps
+/// smoothly at ~60 Hz on Windows without quantizing to 31.25 ms or changing
+/// the global system timer period.
+#[cfg(windows)]
+struct HighResTimer(Option<windows_sys::Win32::Foundation::HANDLE>);
+
+#[cfg(windows)]
+impl HighResTimer {
+    fn new() -> Self {
+        use windows_sys::Win32::System::Threading::{
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, TIMER_ALL_ACCESS,
+        };
+        // SAFETY: anonymous high-resolution waitable timer.
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+        };
+        Self((!handle.is_null()).then_some(handle))
+    }
+
+    fn sleep(&self, duration: Duration) {
+        use windows_sys::Win32::System::Threading::{
+            INFINITE, SetWaitableTimer, WaitForSingleObject,
+        };
+        let Some(handle) = self.0 else {
+            thread::sleep(duration);
+            return;
+        };
+        // Relative time in negative 100 ns intervals.
+        let due = -((duration.as_nanos() / 100).max(1) as i64);
+        // SAFETY: `handle` is a valid waitable timer owned by `self`.
+        let armed = unsafe { SetWaitableTimer(handle, &due, 0, None, std::ptr::null(), 0) != 0 };
+        if armed {
+            // SAFETY: `handle` is valid and armed above.
+            unsafe {
+                WaitForSingleObject(handle, INFINITE);
+            }
+        } else {
+            thread::sleep(duration);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HighResTimer {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        if let Some(handle) = self.0 {
+            // SAFETY: `handle` was created by `CreateWaitableTimerExW`.
+            unsafe {
+                CloseHandle(handle);
+            }
+        }
+    }
 }
 
 fn close(a: &[f32], b: &[f32]) -> bool {
@@ -170,16 +242,15 @@ impl<V: Volume> Ramp<V> {
         if self.finished {
             return;
         }
-        if self.settled
-            && !self
-                .output
-                .read()
-                .is_some_and(|v| close(&v, &self.accepted))
-        {
-            self.finished = true; // Respect manual changes after the hardware has settled.
+        let current = self.output.read();
+        // Respect manual changes after the hardware has settled. An output
+        // that cannot be read right now is not a manual change: restoring
+        // still has to bring back whatever is left.
+        if self.settled && current.as_ref().is_some_and(|v| !close(v, &self.accepted)) {
+            self.finished = true;
             return;
         }
-        self.from = self.output.read().unwrap_or_else(|| self.accepted.clone());
+        self.from = current.unwrap_or_else(|| self.accepted.clone());
         self.target = self
             .original
             .iter()
@@ -241,10 +312,11 @@ mod tests {
     struct Fake {
         values: Vec<f32>,
         fail: bool,
+        unreadable: bool,
     }
     impl Volume for Fake {
         fn read(&self) -> Option<Vec<f32>> {
-            Some(self.values.clone())
+            (!self.unreadable).then(|| self.values.clone())
         }
         fn write(&mut self, values: &[f32]) -> bool {
             self.values[0] = values[0];
@@ -262,6 +334,7 @@ mod tests {
         Ramp::new(Fake {
             values: values.to_vec(),
             fail: false,
+            unreadable: false,
         })
         .unwrap()
     }
@@ -323,6 +396,20 @@ mod tests {
         assert!(close(&r.output.values, &[0.3, 0.8]));
     }
     #[test]
+    fn an_unreadable_output_after_lowering_still_restores() {
+        let mut r = ramp(&[0.3, 0.8]);
+        r.retarget(Some(0.2));
+        r.tick(LOWER.as_secs_f32());
+        assert!(r.settled);
+        r.output.unreadable = true;
+        r.retarget(None);
+        assert!(!r.finished);
+        r.output.unreadable = false;
+        r.tick(RESTORE.as_secs_f32());
+        assert!(close(&r.output.values, &[0.3, 0.8]));
+        assert!(r.finished);
+    }
+    #[test]
     fn ducking_rolls_back_every_channel_on_partial_failure() {
         let mut r = ramp(&[0.3, 0.8]);
         r.output.fail = true;
@@ -356,6 +443,51 @@ mod tests {
     }
 
     #[test]
+    fn settled_guard_stops_polling_and_restore_steps_smoothly() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let writes = Arc::new(AtomicUsize::new(0));
+        struct Counting {
+            values: Vec<f32>,
+            writes: Arc<AtomicUsize>,
+        }
+        impl Volume for Counting {
+            fn read(&self) -> Option<Vec<f32>> {
+                Some(self.values.clone())
+            }
+            fn write(&mut self, values: &[f32]) -> bool {
+                self.values = values.to_vec();
+                self.writes.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+        }
+        let w = writes.clone();
+        let mut guard = Guard::start(0.2, move || {
+            Some(Counting {
+                values: vec![1.0],
+                writes: w,
+            })
+        })
+        .unwrap();
+        // Let the 120 ms lower ramp settle, then hold for 400 ms.
+        thread::sleep(Duration::from_millis(250));
+        let after_settle = writes.load(Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(400));
+        assert_eq!(
+            writes.load(Ordering::Relaxed),
+            after_settle,
+            "settled ducking guard must not keep waking/writing while held"
+        );
+        let before_restore = writes.load(Ordering::Relaxed);
+        guard.restore();
+        let restore_steps = writes.load(Ordering::Relaxed) - before_restore;
+        assert!(
+            restore_steps >= 40,
+            "expected smooth restore ramp (~60 steps/s), got {restore_steps}"
+        );
+    }
+
+    #[test]
     fn a_guard_that_changes_nothing_reports_no_moment() {
         // An already silent output has nothing to lower, so a capture hearing
         // its microphone has not missed anything Hex suppressed.
@@ -366,6 +498,7 @@ mod tests {
                 Some(Fake {
                     values: vec![0.0],
                     fail: false,
+                    unreadable: false,
                 })
             },
             Some(report),

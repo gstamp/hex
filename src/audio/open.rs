@@ -20,6 +20,9 @@ pub(super) type InputOpenResult = (u64, Result<Opened, String>);
 /// What an open resolves: `--device`, the saved microphone, and the open
 /// device's name, which is kept rather than reopened when it resolves again.
 pub(super) struct OpenRequest {
+    /// Only dictation may ask the stereo worker to upgrade before opening.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(super) stereo_hfp: bool,
     pub(super) device_override: Option<String>,
     pub(super) selected_device: Option<String>,
     pub(super) fallback: SelectedFallback,
@@ -41,6 +44,10 @@ pub(super) struct OpenRequest {
     /// A remembered voice-processing failure for this microphone: open the
     /// raw stream even though the lab is on (Labs › Voice isolation).
     pub(super) voice_processing_fallback: bool,
+    /// Whether the open may route to Linux AirPods direct DoAP capture
+    /// (dictation listener only; meetings keep computer/ALSA streams).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(super) allow_direct_airpods: bool,
 }
 
 impl OpenRequest {
@@ -281,6 +288,23 @@ pub(super) fn open_configured_input(request: &OpenRequest) -> Result<Opened> {
     let host = cpal::default_host();
     let (devices, names) = input_devices_of(&host)?;
     let (default, default_name) = default_input_of(&host).unzip();
+    #[cfg(target_os = "linux")]
+    if request.call_input.is_none()
+        && let Some(opened) = crate::linux::airpods::open_if_wanted(
+            request.allow_direct_airpods,
+            request.device_override.as_deref(),
+            request.selected_device.as_deref(),
+            request.keep.as_deref(),
+            &names,
+            default_name.as_deref(),
+        )
+    {
+        return opened;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(opened) = open_pinned_source(request, default.as_ref(), default_name.as_deref()) {
+        return opened;
+    }
     let transports = devices.iter().map(transport).collect::<Vec<_>>();
     let route = request.route(current_route());
     let resolve = |selected: Option<&str>| {
@@ -340,6 +364,15 @@ pub(super) fn open_configured_input(request: &OpenRequest) -> Result<Opened> {
         // handle's default-change report. Windows resolves System default to
         // a listed device, never that handle.
         let on_default_handle = follows_default && !cfg!(target_os = "windows");
+        #[cfg(target_os = "macos")]
+        let stereo_lease = if transport(&device) == Transport::Bluetooth {
+            match device.id().ok() {
+                Some(uid) => super::airpods_stereo::before_open(uid.id(), request.stereo_hfp)?,
+                None => None,
+            }
+        } else {
+            None
+        };
         let mut input = AudioInput::open_device(
             device,
             name,
@@ -348,6 +381,13 @@ pub(super) fn open_configured_input(request: &OpenRequest) -> Result<Opened> {
             request.voice_processing,
             request.voice_processing_fallback,
         )?;
+        #[cfg(target_os = "macos")]
+        {
+            input.stereo_lease = stereo_lease;
+            if let Some(lease) = &mut input.stereo_lease {
+                lease.opened();
+            }
+        }
         input.selection = plan.selection;
         // The ALSA default cannot name another PipeWire source, so Linux
         // moves the opened stream off a Bluetooth default instead.
@@ -394,11 +434,133 @@ pub(super) fn open_configured_input(request: &OpenRequest) -> Result<Opened> {
     )
 }
 
+/// Opens a saved microphone that names one of the sound server's sources, or
+/// returns `None` to resolve it as usual. Under PipeWire (or PulseAudio) the
+/// sound server holds each card, so ALSA's own device for it is busy
+/// (#3559); instead ALSA's default device opens, under the saved
+/// microphone's name so it is kept rather than reopened, and Hex moves its
+/// streams to that source. Until they record there, the input stands in for
+/// the saved microphone (`Selection::Unopenable`), so later looks move them
+/// again.
+#[cfg(target_os = "linux")]
+fn open_pinned_source(
+    request: &OpenRequest,
+    default: Option<&Device>,
+    default_name: Option<&str>,
+) -> Option<Result<Opened>> {
+    use crate::linux::input::route::{pinned_source, route_streams_to};
+
+    if request.device_override.is_some() || request.call_input.is_some() {
+        return None;
+    }
+    let selected = request
+        .selected_device
+        .as_deref()
+        .filter(|name| !crate::audio::hex_microphone::is_hex_virtual_device_name(name))?;
+    let device = default?.clone();
+    // The ALSA default itself is never a sound server source.
+    if default_name == Some(selected) {
+        return None;
+    }
+    let pinned = pinned_source(selected)?;
+    let routed = |first: bool| {
+        if route_streams_to(&pinned, first) {
+            return Selection::InUse;
+        }
+        if first {
+            tracing::warn!(
+                selected = %pinned.description,
+                "could not move the microphone to the saved one; recording from the system default"
+            );
+        } else {
+            tracing::debug!(selected = %pinned.description, "the saved microphone still isn't recording");
+        }
+        Selection::Unopenable
+    };
+    if request.keep.as_deref() == Some(pinned.description.as_str()) {
+        return Some(Ok(Opened::Unchanged {
+            selection: routed(false),
+        }));
+    }
+    let input = AudioInput::open_device(
+        device,
+        pinned.description.clone(),
+        false,
+        request.renegotiate_rate,
+        request.voice_processing,
+        request.voice_processing_fallback,
+    );
+    Some(input.map(|mut input| {
+        input.selection = routed(true);
+        Opened::Input(Box::new(input))
+    }))
+}
+
+/// Returns the resolved device's name when dictation's configured input
+/// lands on [`Transport::Bluetooth`], without opening any audio stream.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(super) fn resolved_bluetooth_device(
+    device_override: Option<&str>,
+    selected: Option<&str>,
+    names: &[String],
+    default: Option<(&str, Transport)>,
+    transport: impl Fn(usize) -> Transport,
+    route: Route,
+) -> Option<String> {
+    let default_name = default.map(|(name, _)| name);
+    let plan = resolve_input(
+        device_override,
+        selected,
+        names,
+        default_name,
+        &transport,
+        route,
+    )
+    .ok()?;
+    match plan.target {
+        InputTarget::Named(index) | InputTarget::StandIn(index) => {
+            (transport(index) == Transport::Bluetooth).then(|| names[index].clone())
+        }
+        InputTarget::SystemDefault => default
+            .filter(|(_, kind)| *kind == Transport::Bluetooth)
+            .map(|(name, _)| name.to_owned()),
+    }
+}
+
+/// When dictation's configured input resolves to a Bluetooth microphone,
+/// returns its name without opening a CoreAudio stream so idle startup and
+/// selection checks never flip a headset into call audio.
+#[cfg(target_os = "macos")]
+pub(crate) fn bluetooth_idle_device(
+    device_override: Option<&str>,
+    selected_device: Option<&str>,
+) -> Option<String> {
+    if fixture::path().is_some() {
+        return None;
+    }
+    let host = cpal::default_host();
+    let (devices, names) = input_devices_of(&host).ok()?;
+    let default = default_input_of(&host);
+    let transports = devices.iter().map(transport).collect::<Vec<_>>();
+    let default_info = default
+        .as_ref()
+        .map(|(device, name)| (name.as_str(), transport(device)));
+    resolved_bluetooth_device(
+        device_override,
+        selected_device,
+        &names,
+        default_info,
+        |index| transports[index],
+        current_route(),
+    )
+}
+
 /// Opens `device` alone, or fails: never the system default or another
 /// input in its place, so nothing else is opened on the way.
 #[cfg(target_os = "macos")]
 pub fn open_named_input(device: &str) -> Result<AudioInput> {
     let opened = open_configured_input(&OpenRequest {
+        stereo_hfp: false,
         device_override: None,
         selected_device: Some(device.to_owned()),
         fallback: SelectedFallback::Never,
@@ -408,6 +570,7 @@ pub fn open_named_input(device: &str) -> Result<AudioInput> {
         renegotiate_rate: false,
         voice_processing: false,
         voice_processing_fallback: false,
+        allow_direct_airpods: false,
     })?;
     match opened {
         Opened::Input(input) if input.device_name == device => Ok(*input),
@@ -425,6 +588,7 @@ pub fn open_named_input(device: &str) -> Result<AudioInput> {
 #[cfg(target_os = "macos")]
 pub fn open_dictation_input(selected_device: Option<&str>) -> Result<AudioInput> {
     match open_configured_input(&OpenRequest {
+        stereo_hfp: false,
         device_override: None,
         selected_device: selected_device.map(str::to_owned),
         fallback: SelectedFallback::Immediate,
@@ -434,6 +598,7 @@ pub fn open_dictation_input(selected_device: Option<&str>) -> Result<AudioInput>
         renegotiate_rate: false,
         voice_processing: false,
         voice_processing_fallback: false,
+        allow_direct_airpods: false,
     })? {
         Opened::Input(input) => Ok(*input),
         Opened::Unchanged { .. } => Err(eyre!("nothing was open to keep")),
@@ -452,6 +617,7 @@ pub fn open_meeting_input(
     renegotiate_rate: bool,
 ) -> Result<Opened> {
     open_configured_input(&OpenRequest {
+        stereo_hfp: false,
         device_override: None,
         selected_device: selected_device.map(str::to_owned),
         fallback: SelectedFallback::Immediate,
@@ -461,6 +627,7 @@ pub fn open_meeting_input(
         renegotiate_rate,
         voice_processing: false,
         voice_processing_fallback: false,
+        allow_direct_airpods: false,
     })
 }
 

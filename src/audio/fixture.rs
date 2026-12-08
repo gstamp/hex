@@ -111,11 +111,14 @@ pub(super) fn open(path: &Path) -> Result<AudioInput> {
     );
     Ok(AudioInput {
         _stream: None,
+        #[cfg(target_os = "macos")]
+        stereo_lease: None,
         chunks,
         sample_rate,
         device_name: NAME.into(),
         uid: None,
         selection: Selection::InUse,
+        transport: super::transport::Transport::Other,
         voice_path: super::stream::VoicePath::Raw,
         stream_errors,
         watch_service_restarts: false,

@@ -15,7 +15,9 @@ impl Capsule {
         }
     }
 
-    /// The ✕'s first step: ask before anything is lost.
+    /// The ✕'s first step: ask before anything is lost. The prototype's
+    /// open header has no ✕; Discard moves behind Stop in a follow-up.
+    #[allow(dead_code)]
     pub(super) fn ask_discard(&mut self) {
         if let State::Recording {
             stopping: false,
@@ -60,6 +62,7 @@ impl Capsule {
 
     pub(super) fn capture_stopped(&mut self) {
         self.presentation.hold_hover = false;
+        self.radar.clear();
         if let State::Recording {
             recording, hovered, ..
         } = &self.state
@@ -100,6 +103,7 @@ impl Capsule {
         self.display = anchor.display;
         self.waveform = Some(Box::new(waveform::Listening::new(Instant::now())));
         self.live = Live::default();
+        self.radar.clear();
         self.throw.stop();
         // Nothing here mounts with an entrance of its own: the surface
         // carries the change.
@@ -110,6 +114,7 @@ impl Capsule {
     pub(super) fn published(&mut self, manifest: Box<MeetingManifest>) {
         self.presentation.hold_hover = false;
         self.live = Live::default();
+        self.radar.clear();
         let hover = if self.hovered() {
             ReadyHover::Hovered
         } else {
@@ -218,10 +223,6 @@ impl Pill {
             ControllerEvent::Transcribing => model.shown.take(),
             ControllerEvent::Finished(m) if model.shown.as_ref() == Some(&m.id) => {
                 model.shown.take()
-            }
-            ControllerEvent::Discarded(id) if model.shown.as_ref() == Some(id) => {
-                model.shown.take();
-                None
             }
             _ => None,
         };

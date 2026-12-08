@@ -50,6 +50,16 @@ impl Panel {
     }
 }
 
+static PASTE_PICKER: std::sync::OnceLock<rune::OverlayHandle<Panel>> = std::sync::OnceLock::new();
+
+/// Follows `capture.show_overlays_in_recordings` on the Paste Last picker overlay.
+#[cfg(hex_capture)]
+pub(crate) fn show_in_recordings(shown: bool) {
+    if let Some(panel) = PASTE_PICKER.get() {
+        panel.set_exclude_from_capture(!shown);
+    }
+}
+
 pub(crate) fn install<S: 'static>(app: &mut rune::App<S>) {
     use rune::{
         DisplayTarget, KeyPolicy, OverlayInput, OverlayLevel, OverlayOptions, OverlayPlacement,
@@ -64,13 +74,23 @@ pub(crate) fn install<S: 'static>(app: &mut rune::App<S>) {
             keys: KeyPolicy::None,
             display: DisplayTarget::UnderPointer,
             level: OverlayLevel::AboveOverlays,
-            exclude_from_capture: true,
+            exclude_from_capture: {
+                #[cfg(hex_capture)]
+                {
+                    !crate::capture_host::own_windows_recorded()
+                }
+                #[cfg(not(hex_capture))]
+                {
+                    true
+                }
+            },
             ..Default::default()
         })
         .release_gpu_when_hidden()
         // A decoded picture wakes the picker to draw it.
         .setup(|s: &mut Panel, waker| s.images = Some(rune::ImageCache::new(waker)));
     let panel = app.overlay(spec, Panel::default());
+    let _ = PASTE_PICKER.set(panel.clone());
     browse::install(Box::new(move |next| {
         let handle = panel.clone();
         panel.update(move |s, tx| {
@@ -108,7 +128,7 @@ pub(crate) fn install<S: 'static>(app: &mut rune::App<S>) {
 }
 
 fn panel(s: &Panel, cx: &mut rune::Cx<Panel>) -> El {
-    let p = Paint::new(cx.system_dark(), cx.env().scale);
+    let p = super::glass::paint(cx.system_dark(), cx.env().scale);
     let epoch = s.view.epoch;
     let trigger = crate::app_settings::paste_last_keycaps();
     view::stage(
@@ -217,6 +237,8 @@ pub(super) fn preview(ui: &super::Ui, p: Paint) -> Option<El> {
     if !preview.shown {
         return None;
     }
+    // Glass is dark whatever the window's appearance.
+    let p = super::glass::paint(p.k.dark, 1.0 / p.hair);
     let rows = fixture::rows().into();
     let trigger = ["⌥", "⇧", "V"].map(str::to_owned);
     Some(

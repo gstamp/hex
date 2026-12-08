@@ -2,8 +2,22 @@
 //! and footer.
 use super::*;
 
-/// The list hanging under the open capsule, `x` and `w` its shell's.
-pub(super) fn list_view(p: Paint, list: &List, x: f32, w: f32, reduced: bool) -> El {
+/// Between the search field and the first section.
+const FIELD_GAP: f32 = 4.0;
+
+/// The list hanging under the open capsule, `x` and `w` its shell's:
+/// searching, its field on top, then the suggestions and the recent
+/// sessions under their own headers, every row 32 pt on the 6 pt inset.
+/// The highlighted row says what ⏎ does there.
+pub(super) fn list_view(
+    p: Paint,
+    list: &List,
+    typed: &rune::TextEdit,
+    caret_on: bool,
+    x: f32,
+    w: f32,
+    reduced: bool,
+) -> El {
     let k = p.k;
     let h = list_height(list);
     // Rows and headers keep their identity across a filter: the ones that
@@ -18,100 +32,96 @@ pub(super) fn list_view(p: Paint, list: &List, x: f32, w: f32, reduced: bool) ->
     let mut body = col().absolute(0.0, 0.0).w(w).px(LIST_PAD).pt(LIST_PAD);
     let suggesting = list.suggesting();
     let saving = list.always.as_ref().is_some_and(|(_, shift)| *shift);
-    // Over the suggestions, the header's right says what ⇧ does (the
-    // search's footer says it there).
-    let room = w - 2.0 * LIST_PAD - 2.0 * ROW_PX - measure(list.title, small()) - 16.0;
-    let shift_hint = match (&list.always, suggesting) {
-        (Some((site, _)), true) if saving || list.target.is_some() => Some(
-            label(
-                &ellipsize(&shift_hint(list, site, room), small(), room),
-                k.ty.small_medium,
-                if saving { p.accent() } else { p.faint() },
-            )
-            .key("shift-hint"),
-        ),
-        _ => None,
-    };
-    if headed(list) {
+    if !suggesting {
+        body = body.child(search_field(p, typed, caret_on).mb(FIELD_GAP));
+    }
+    let split = list.suggested.min(list.rows.len());
+    let sections = [
+        (tr("Suggested"), 0..split),
+        (tr("Recent"), split..list.rows.len()),
+    ];
+    for (title, range) in sections {
+        if range.is_empty() {
+            continue;
+        }
         body = body.child(
             row()
-                .key(format!("section-{}", list.title))
+                .key(format!("section-{title}"))
                 .items_end()
                 .h(HEADER_H)
                 .px(ROW_PX)
                 .pb(HEADER_PB)
-                .child(label(list.title, k.ty.small_medium, p.faint()))
-                .child(el().grow(1.0))
-                .children(shift_hint)
+                .child(label(title, k.ty.small_medium, p.faint()))
                 .transition(in_place),
         );
-    }
-    for (n, dest) in list.rows.iter().enumerate() {
-        // The name keeps its width; a long reason is cut first, to no
-        // less than two fifths of the row.
-        let content = w - 2.0 * LIST_PAD - 2.0 * ROW_PX - 2.0 * ROW_PX;
-        let why_room = (content - measure(&dest.name, medium())).max(content * 0.4);
-        let why = ellipsize(&dest.why, small(), why_room);
-        let max = content - measure(&why, small());
-        let mut entry = row()
-            .key(format!("row-{}", dest.name))
-            .trace_name("row")
-            .center_y()
-            .h(ROW_H)
-            .px(ROW_PX)
-            .gap(ROW_PX)
-            .radius(ROW_RADIUS)
-            .press(k.c.pressed)
-            .child(label(
-                &ellipsize(&dest.name, medium(), max),
-                medium(),
-                p.text(),
-            ))
-            .child(el().grow(1.0))
-            // The best suggestion is marked by its reason, on the
-            // name's baseline; Shift down, only where a rule would send.
-            .child(
-                label(
-                    &why,
-                    small(),
-                    if saving {
-                        if list.target == Some(n) {
-                            p.accent()
-                        } else {
-                            p.muted()
-                        }
-                    } else if suggesting && n == 0 {
+        for n in range {
+            let dest = &list.rows[n];
+            let highlighted = (!suggesting || list.arrows) && n == list.selected;
+            let send_w = send_hint_width();
+            // The name keeps its width; a long reason is cut first, to no
+            // less than two fifths of the row.
+            let content = w - 2.0 * LIST_PAD - 2.0 * ROW_PX - 2.0 * ROW_PX;
+            let why_room = (content - measure(&dest.name, medium())).max(content * 0.4);
+            let why = ellipsize(&dest.why, small(), why_room);
+            let trail = if highlighted {
+                send_w
+            } else {
+                measure(&why, small())
+            };
+            let max = content - trail;
+            let reason = label(
+                &why,
+                small(),
+                if saving {
+                    if list.target == Some(n) {
                         p.accent()
                     } else {
                         p.muted()
-                    },
-                )
-                .offset(0.0, (medium().size - small().size) * BASELINE_DROP),
-            )
-            .role("button")
-            .label(dest.name.clone())
-            .hit()
-            .on_press_tx(press(Id::Row(n)))
-            // The row the pointer moves on is where a Shift pick goes.
-            .on_pointer_move_local(move |s: &mut CapsuleState, _, tx| s.point(n, true, tx))
-            .on_hover_change(move |s: &mut CapsuleState, on, tx| {
-                if on {
-                    tx.live_only();
+                    }
+                } else if n == 0 {
+                    p.accent()
                 } else {
-                    s.point(n, false, tx);
-                }
-            })
-            .transition(in_place);
-        // The suggestions mark only the best, by its reason: a click
-        // picks, so no row is "selected" until the search opens. There
-        // the highlight follows the pointer and the arrows alike, so it
-        // is the row's only fill.
-        if suggesting {
-            entry = entry.hover(k.c.hover);
-        } else if n == list.selected {
-            entry = entry.fill(k.c.layer_02);
+                    p.muted()
+                },
+            )
+            .offset(0.0, (medium().size - small().size) * BASELINE_DROP);
+            let mut entry = row()
+                .key(format!("row-{}", dest.session))
+                .trace_name("row")
+                .center_y()
+                .h(ROW_H)
+                .px(ROW_PX)
+                .gap(ROW_PX)
+                .radius(ROW_RADIUS)
+                .press(k.c.pressed)
+                .child(label(
+                    &ellipsize(&dest.name, medium(), max),
+                    medium(),
+                    p.text(),
+                ))
+                .child(el().grow(1.0))
+                // The highlighted row says what ⏎ does; the rest say why.
+                .child(if highlighted { send_hint(p) } else { reason })
+                .role("button")
+                .label(dest.name.clone())
+                .hit()
+                .on_press_tx(press(Id::Row(n)))
+                .on_pointer_move_local(move |s: &mut CapsuleState, _, tx| s.point(n, true, tx))
+                .on_hover_change(move |s: &mut CapsuleState, on, tx| {
+                    if on {
+                        tx.live_only();
+                    } else {
+                        s.point(n, false, tx);
+                    }
+                })
+                .transition(in_place);
+            if highlighted {
+                entry = entry.fill(k.c.layer_02);
+            } else {
+                entry = entry.hover(k.c.hover);
+            }
+            body = body.child(entry);
         }
-        body = body.child(entry);
     }
     if unmatched(list) {
         body = body.child(
@@ -124,27 +134,119 @@ pub(super) fn list_view(p: Paint, list: &List, x: f32, w: f32, reduced: bool) ->
                 .transition(in_place),
         );
     }
-    let sendable = !list.rows.is_empty();
     let footer = match (&list.always, list.footer) {
         (_, Footer::Suggesting) => Some(suggesting_footer(p, list.queued)),
         (Some((site, true)), _) => Some(saving_hint(p, list, site, w)),
-        (_, Footer::Search { remember }) => Some(search_hints(
-            p,
-            remember && sendable,
-            sendable,
-            list.queued,
-            w,
-        )),
+        // Send is on the highlighted row; the footer keeps the rules.
+        (_, Footer::Search { .. }) => Some(search_hints(p, false, false, list.queued, w)),
     };
     list_panel(p, body, footer, x, w, h, blur)
 }
+
+/// What ⏎ does on the highlighted row: the word on the names' baseline,
+/// then the key itself, bare on the lit row. A tray round it is a button's
+/// height, which would stand 2 pt from the row's top and bottom and 10 pt
+/// from its end; the key alone clears them by 5 pt with its edge on the
+/// reasons' right rail.
+fn send_hint(p: Paint) -> El {
+    use super::super::controls::{KeySize, keycap};
+    row()
+        .key("send-hint")
+        .center_y()
+        .gap(HINT_GAP)
+        .child(
+            label(tr("Send"), small(), p.muted())
+                .offset(0.0, (medium().size - small().size) * BASELINE_DROP),
+        )
+        .child(keycap(p, 0, "⏎", KeySize::Small, false))
+}
+
+/// A [`send_hint`]'s width.
+fn send_hint_width() -> f32 {
+    measure(tr("Send"), small()) + HINT_GAP + super::super::controls::KeySize::Small.min_width()
+}
+
+/// The search field at the top of the open list: a focused single-line input
+/// in a recessed well with the theme's active focus border, blinking caret and
+/// I-beam cursor. Hex's tap or hook feeds it without stealing OS window focus.
+fn search_field(p: Paint, typed: &rune::TextEdit, caret_on: bool) -> El {
+    let c = &p.k.c;
+    let mut edit = typed.clone();
+    edit.set_single_line(true);
+    edit.focused = true;
+    let caret = p.k.alpha(c.text_base, if caret_on { 1.0 } else { 0.0 });
+    let input = rune::text_input(&edit, p.k.ty.ui_compact)
+        .single_line()
+        .key("input")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .color(c.text_base)
+        .placeholder(tr("Search sessions…"), c.text_faint)
+        .caret(caret, p.k.selection())
+        .label(tr("Send to"))
+        .on_edit(CapsuleState::search_edit_mut);
+    let value = row()
+        .key("value")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(BADGE_GAP)
+        .center_y()
+        .clip_rounded(0.0)
+        .child(
+            el().key("leading")
+                .pl(ROW_PX)
+                .center()
+                .child(rune::icon(p.k.glyph.search, 16.0).color(p.muted()))
+                .a11y_hidden(),
+        )
+        .child(input);
+    row()
+        .key("field")
+        .trace_name("field")
+        .role("textbox")
+        .cursor(rune::Cursor::Text)
+        .h(ROW_H)
+        .w_full()
+        .pr(ROW_PX)
+        .center_y()
+        .radius(ROW_RADIUS)
+        .fill(if p.k.dark {
+            c.bg_deep
+        } else {
+            c.surface_raised_base
+        })
+        .border(1.0, c.border_focus)
+        .box_shadow(rune::Shadow {
+            spread: 2.0,
+            color: p
+                .k
+                .alpha(c.border_focus, if p.k.dark { 0.22 } else { 0.24 }),
+            ..Default::default()
+        })
+        .box_shadow(rune::Shadow {
+            y: 1.0,
+            blur: 2.0,
+            color: p.k.alpha(c.black, if p.k.dark { 0.40 } else { 0.08 }),
+            inset: true,
+            ..Default::default()
+        })
+        .child(value)
+        .hit()
+}
+
+/// Beside a footer action's words, inside its hover pill. The footer's
+/// sides are this much narrower than the rows' text rail, so the pill
+/// bleeds past the rail and the words stay on it.
+const ACTION_PX: f32 = 6.0;
 
 /// A quiet clickable footer action in the Send-to list.
 fn footer_action(p: Paint, key: &str, text_label: &'static str, id: Id) -> El {
     row()
         .key(key.to_owned())
         .h(22.0)
-        .px(6.0)
+        .px(ACTION_PX)
         .center_y()
         .radius(ROW_RADIUS - 2.0)
         .hover(p.k.c.hover)
@@ -179,9 +281,9 @@ pub(super) fn search_hints(p: Paint, remember: bool, send: bool, queued: bool, w
     const SEND: [&str; 1] = ["⏎"];
     const REMEMBER: [&str; 2] = ["⇧", "⏎"];
     let room = w - 2.0 * LIST_PAD - 2.0 * ROW_PX;
-    let rules_w = measure(tr("All rules…"), small()) + 12.0;
+    let rules_w = measure(tr("All rules…"), small()) + ACTION_PX;
     let cancel_w = if queued {
-        measure(tr("Cancel send"), small()) + 12.0 + HINTS_GAP
+        measure(tr("Cancel send"), small()) + 2.0 * ACTION_PX + HINTS_GAP
     } else {
         0.0
     };
@@ -198,6 +300,7 @@ pub(super) fn search_hints(p: Paint, remember: bool, send: bool, queued: bool, w
     let left = row()
         .key("left")
         .center_y()
+        .pl(ACTION_PX)
         .gap(HINTS_GAP)
         .grow(1.0)
         .children(send.then(|| hint(p, tr("Send"), &SEND).key("send")))
@@ -213,40 +316,6 @@ pub(super) fn search_hints(p: Paint, remember: bool, send: bool, queued: bool, w
             tr("All rules…"),
             Id::OpenRules,
         ))
-}
-
-/// The suggestions' header line for what ⇧ does, cut to `room`: before
-/// Shift, how to save a rule; with it, where the rule would send `site`,
-/// following the row under the pointer.
-pub(super) fn shift_hint(list: &List, site: &str, room: f32) -> String {
-    let style = small();
-    let shift = list.always.as_ref().is_some_and(|(_, shift)| *shift);
-    let to = list.target_dest().map(|dest| dest.name.as_str());
-    let template = match (shift, to) {
-        (false, _) => "⇧-click to always send {site} here",
-        (true, Some(_)) => "Always send {site} to {name}",
-        (true, None) => "Always send {site} to…",
-    };
-    let words = measure(
-        &crate::desktop::i18n::tr_named(template, &[("site", ""), ("name", "")]),
-        style,
-    );
-    let left = (room - words).max(0.0);
-    let to = to.filter(|_| shift).unwrap_or("");
-    let (site_w, to_w) = (measure(site, style), measure(to, style));
-    let (site_room, to_room) = if site_w + to_w <= left {
-        (site_w, to_w)
-    } else {
-        let to_room = to_w.min(left * 0.4);
-        (left - to_room, to_room)
-    };
-    crate::desktop::i18n::tr_named(
-        template,
-        &[
-            ("site", &ellipsize(site, style, site_room)),
-            ("name", &ellipsize(to, style, to_room)),
-        ],
-    )
 }
 
 /// Shift down: the footer says where the rule will send `site`, each in
@@ -269,6 +338,7 @@ pub(super) fn saving_hint(p: Paint, list: &List, site: &str, w: f32) -> El {
     };
     let mut hint = row()
         .center_y()
+        .pl(ACTION_PX)
         .gap(BADGE_GAP)
         .key("saving")
         .child(label(tr("Always send"), small(), p.muted()))
@@ -376,51 +446,31 @@ pub(super) fn badge_icon(kind: Badge, width: f32, color: Color) -> Shape {
 
 /// The footer's height, and the list's below its last row.
 pub(super) fn footer_height() -> f32 {
-    match tuning::get().list_footer {
-        ListFooter::Band => LIST_PAD + BAND_H,
-        ListFooter::Well => LIST_PAD + WELL_H + LIST_PAD,
-    }
+    LIST_PAD + BAND_H
 }
 
-/// The hints set apart from the rows: (A) a full-width band on a quiet
-/// fill under a rule, or (B) a rounded well inset like the rows.
+/// The hints set apart from the rows: a full-width band on a quiet fill
+/// under a rule.
 pub(super) fn footer_box(p: Paint, hints: El, w: f32, h: f32) -> El {
     let k = p.k;
-    match tuning::get().list_footer {
-        ListFooter::Band => el()
-            .key("footer")
-            .absolute(0.0, h - BAND_H)
-            .size(w, BAND_H)
-            .fill(k.c.layer_01)
-            .child(
-                el().key("rule")
-                    .absolute(0.0, 0.0)
-                    .size(w, p.hair)
-                    .fill(k.c.border_weak),
-            )
-            .child(
-                row()
-                    .absolute(0.0, 0.0)
-                    .size(w, BAND_H)
-                    .center_y()
-                    .px(LIST_PAD + ROW_PX)
-                    .child(hints.grow(1.0)),
-            ),
-        ListFooter::Well => el()
-            .key("footer")
-            .absolute(LIST_PAD, h - LIST_PAD - WELL_H)
-            .size(w - 2.0 * LIST_PAD, WELL_H)
-            .radius(ROW_RADIUS)
-            .fill(k.c.layer_01)
-            .child(
-                row()
-                    .absolute(0.0, 0.0)
-                    .size(w - 2.0 * LIST_PAD, WELL_H)
-                    .center_y()
-                    .px(ROW_PX)
-                    .child(hints.grow(1.0)),
-            ),
-    }
+    el().key("footer")
+        .absolute(0.0, h - BAND_H)
+        .size(w, BAND_H)
+        .fill(k.c.layer_01)
+        .child(
+            el().key("rule")
+                .absolute(0.0, 0.0)
+                .size(w, p.hair)
+                .fill(k.c.border_weak),
+        )
+        .child(
+            row()
+                .absolute(0.0, 0.0)
+                .size(w, BAND_H)
+                .center_y()
+                .px(LIST_PAD + ROW_PX - ACTION_PX)
+                .child(hints.grow(1.0)),
+        )
 }
 
 pub(super) fn list_panel(
@@ -438,10 +488,15 @@ pub(super) fn list_panel(
         .trace_name("list")
         .absolute(x, LIST_Y)
         .size(w, h)
-        .radius(LIST_RADIUS)
-        .fill(k.c.bg_base);
-    for shadow in &k.elevation.overlay {
-        panel = panel.box_shadow(*shadow);
+        .radius(LIST_RADIUS);
+    let glass = glass::on();
+    if glass {
+        panel = glass::shell(panel, glass::Lift::Card);
+    } else {
+        panel = panel.fill(k.c.bg_base);
+        for shadow in &k.elevation.overlay {
+            panel = panel.box_shadow(*shadow);
+        }
     }
     // The clip is on an inner box: clipping the panel itself would cut off
     // its own ring and shadow.
@@ -453,13 +508,14 @@ pub(super) fn list_panel(
             .child(body)
             .children(hints.map(|hints| footer_box(p, hints, w, h))),
     );
-    if k.dark {
+    if k.dark && !glass {
         panel = panel.child(rim(k, w, h, LIST_RADIUS));
     }
     panel
         .motion(tuning::get().island)
         .role("list")
         .label(tr("Send to"))
+        .preserve_focus_on_press(true)
         .hit()
         // Hex's tap reports a press on the list before the list hears it:
         // the pointer being here keeps it from reading as a click away.
@@ -490,12 +546,23 @@ pub(super) fn headed(list: &List) -> bool {
 /// The list's height: its header, rows (at least the room it keeps), and
 /// the search's footer.
 pub(crate) fn list_height(list: &List) -> f32 {
-    let header = if headed(list) { HEADER_H } else { 0.0 };
+    let split = list.suggested.min(list.rows.len());
+    let sections = usize::from(split > 0) + usize::from(list.rows.len() > split);
+    let header = if headed(list) {
+        sections.max(1) as f32 * HEADER_H
+    } else {
+        0.0
+    };
+    let field = if list.suggesting() {
+        0.0
+    } else {
+        ROW_H + FIELD_GAP
+    };
     let rows = list
         .rows
         .len()
         .max(list.min_rows)
         .max(usize::from(unmatched(list))) as f32;
     let footer = footer_height();
-    LIST_PAD + header + rows * ROW_H + footer
+    LIST_PAD + field + header + rows * ROW_H + footer
 }

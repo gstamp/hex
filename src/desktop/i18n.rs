@@ -12,18 +12,32 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use strings::TRANSLATIONS;
 
 mod agents;
+mod airpods_direct;
+mod airpods_stereo;
+mod bluetooth_warm;
 mod calls;
+mod chinese_output;
+mod classic_indicator;
+mod cleanup;
 mod clipboard_phrase;
 mod clock;
+mod cohere_v2;
 mod confirm_cancel;
+mod dictation_menu;
 mod failures;
 mod french;
 mod history;
 mod hud_height;
 mod hungarian;
 mod labs;
+mod last_session;
+mod meet_app;
 mod meeting_audio_source;
+mod meeting_events;
+mod meeting_menu_bar_timer;
 mod meeting_mute;
+mod meeting_radar;
+mod meeting_shortcut;
 mod meetings;
 mod menu;
 mod middle_mouse;
@@ -31,16 +45,23 @@ mod model_switch;
 pub(crate) mod numbers;
 mod onboarding;
 mod portuguese;
+mod rise_and_fall;
 mod routing;
 mod russian;
 mod screenshots;
+mod shortcut_paste;
 mod signature;
+mod speaker_names;
 mod strings;
 mod style;
 mod text_language;
 mod traditional_chinese;
 mod transcript_edits;
+mod turkish;
+mod unified_capture;
 mod voice_isolation;
+mod voice_remote;
+mod window_refresh;
 
 pub(crate) use clock::{clock_time, twelve_hour_clock};
 
@@ -50,8 +71,8 @@ pub(crate) type LanguageChoice = (Option<&'static str>, &'static str);
 
 /// The selectable interface languages: persisted code and native name. The
 /// leading `None` entry follows the system display language. Português
-/// (Brasil), Français, 繁體中文, Русский, and Magyar have not had a native
-/// speaker's review yet.
+/// (Brasil), Français, 繁體中文, Русский, Magyar, and Türkçe have not had a
+/// native speaker's review yet.
 pub(crate) const LANGUAGE_CHOICES: &[LanguageChoice] = &[
     (None, "System"),
     (Some("en"), "English"),
@@ -66,6 +87,7 @@ pub(crate) const LANGUAGE_CHOICES: &[LanguageChoice] = &[
     (Some("fr"), "Français"),
     (Some("ru"), "Русский"),
     (Some("hu"), "Magyar"),
+    (Some("tr"), "Türkçe"),
 ];
 
 /// [`LANGUAGE_CHOICES`] in the order the select offers them: System first,
@@ -119,10 +141,12 @@ const TRADITIONAL_CHINESE_COLUMN: u8 = 8;
 const RUSSIAN_COLUMN: u8 = 9;
 /// Hungarian, kept in its own table ([`hungarian::TRANSLATIONS`]).
 const HUNGARIAN_COLUMN: u8 = 10;
+/// Turkish, kept in its own table ([`turkish::TRANSLATIONS`]).
+const TURKISH_COLUMN: u8 = 11;
 
 /// The column for a persisted code; `pt` (any Portuguese system language)
-/// is Brazilian Portuguese, `fr` any French one, `ru` any Russian one, and
-/// `hu` any Hungarian one.
+/// is Brazilian Portuguese, `fr` any French one, `ru` any Russian one, `hu`
+/// any Hungarian one, and `tr` any Turkish one.
 fn column_for_code(code: &str) -> u8 {
     match code {
         "pl" => 0,
@@ -136,6 +160,7 @@ fn column_for_code(code: &str) -> u8 {
         "fr" => FRENCH_COLUMN,
         "ru" => RUSSIAN_COLUMN,
         "hu" => HUNGARIAN_COLUMN,
+        "tr" => TURKISH_COLUMN,
         _ => ENGLISH,
     }
 }
@@ -335,6 +360,7 @@ pub(crate) fn tr(english: &str) -> &str {
         FRENCH_COLUMN => french::table(),
         RUSSIAN_COLUMN => russian::table(),
         HUNGARIAN_COLUMN => hungarian::table(),
+        TURKISH_COLUMN => turkish::table(),
         _ => &tables()[column as usize],
     };
     table.get(english).copied().unwrap_or(english)
@@ -407,9 +433,16 @@ pub(super) fn all_translations() -> impl Iterator<Item = &'static (&'static str,
         .chain(meetings::TRANSLATIONS)
         .chain(labs::TRANSLATIONS)
         .chain(meeting_audio_source::TRANSLATIONS)
+        .chain(meeting_menu_bar_timer::TRANSLATIONS)
+        .chain(dictation_menu::TRANSLATIONS)
         .chain(meeting_mute::TRANSLATIONS)
+        .chain(meeting_radar::TRANSLATIONS)
+        .chain(meeting_shortcut::TRANSLATIONS)
         .chain(confirm_cancel::TRANSLATIONS)
         .chain(middle_mouse::TRANSLATIONS)
+        .chain(shortcut_paste::TRANSLATIONS)
+        .chain(last_session::TRANSLATIONS)
+        .chain(speaker_names::TRANSLATIONS)
         .chain(style::TRANSLATIONS)
         .chain(signature::TRANSLATIONS)
         .chain(clipboard_phrase::TRANSLATIONS)
@@ -419,7 +452,19 @@ pub(super) fn all_translations() -> impl Iterator<Item = &'static (&'static str,
         .chain(menu::TRANSLATIONS)
         .chain(history::TRANSLATIONS)
         .chain(screenshots::TRANSLATIONS)
+        .chain(unified_capture::TRANSLATIONS)
         .chain(routing::TRANSLATIONS)
+        .chain(chinese_output::TRANSLATIONS)
+        .chain(cohere_v2::TRANSLATIONS)
+        .chain(classic_indicator::TRANSLATIONS)
+        .chain(meet_app::TRANSLATIONS)
+        .chain(bluetooth_warm::TRANSLATIONS)
+        .chain(airpods_direct::TRANSLATIONS)
+        .chain(airpods_stereo::TRANSLATIONS)
+        .chain(meeting_events::TRANSLATIONS)
+        .chain(rise_and_fall::TRANSLATIONS)
+        .chain(voice_remote::TRANSLATIONS)
+        .chain(window_refresh::TRANSLATIONS)
 }
 
 #[cfg(test)]
@@ -458,6 +503,13 @@ mod tests {
         );
         assert_eq!(column_for_code("hu"), super::HUNGARIAN_COLUMN);
         assert!(LANGUAGE_CHOICES.contains(&(Some("hu"), "Magyar")));
+        assert_eq!(column_for_language_tag("tr-TR"), super::TURKISH_COLUMN);
+        assert_eq!(
+            column_for_language_tag("tr_TR.UTF-8"),
+            super::TURKISH_COLUMN
+        );
+        assert_eq!(column_for_code("tr"), super::TURKISH_COLUMN);
+        assert!(LANGUAGE_CHOICES.contains(&(Some("tr"), "Türkçe")));
     }
 
     #[test]
@@ -557,6 +609,15 @@ mod tests {
     }
 
     #[test]
+    fn turkish_translates_with_its_column() {
+        super::set_current(super::TURKISH_COLUMN);
+        assert_eq!(super::tr("Don't switch"), "Değiştirme");
+        assert_eq!(super::tr_fill("Remove {}?", "x"), "x kaldırılsın mı?");
+        super::set_current(super::ENGLISH);
+        assert_eq!(super::tr("Don't switch"), "Don't switch");
+    }
+
+    #[test]
     fn portuguese_translates_with_its_column() {
         super::set_current(super::PORTUGUESE_COLUMN);
         assert_eq!(super::tr("Labs"), "Labs");
@@ -605,6 +666,59 @@ mod tests {
         assert_eq!(language_from_env(None, None, None), "");
     }
 
+    fn extra_language_tables() -> [(
+        &'static str,
+        &'static std::collections::HashMap<&'static str, &'static str>,
+    ); 5] {
+        [
+            ("French", super::french::table()),
+            ("Portuguese", super::portuguese::table()),
+            ("Russian", super::russian::table()),
+            ("Hungarian", super::hungarian::table()),
+            ("Turkish", super::turkish::table()),
+        ]
+    }
+
+    fn extra_language_entries() -> [(&'static str, Vec<(&'static str, &'static str)>); 5] {
+        [
+            ("French", super::french::entries().collect()),
+            ("Portuguese", super::portuguese::entries().collect()),
+            ("Russian", super::russian::entries().collect()),
+            ("Hungarian", super::hungarian::entries().collect()),
+            ("Turkish", super::turkish::entries().collect()),
+        ]
+    }
+
+    /// Asserts that `english` has a non-empty translation in every supported
+    /// non-English language: the 6-column table, French, Portuguese, Russian,
+    /// Hungarian, Turkish, and Traditional Chinese.
+    fn assert_every_language(
+        six_column: &std::collections::HashMap<&'static str, [&'static str; 6]>,
+        english: &str,
+    ) {
+        let translations = six_column
+            .get(english)
+            .unwrap_or_else(|| panic!("{english:?} has no translations"));
+        assert!(
+            translations
+                .iter()
+                .all(|translation| !translation.is_empty()),
+            "{english:?} is missing a language"
+        );
+        for (language, table) in extra_language_tables() {
+            assert!(
+                table.get(english).is_some_and(|text| !text.is_empty()),
+                "{language} has no translation for {english:?}"
+            );
+        }
+        assert!(
+            super::traditional_chinese::table()
+                .get(english)
+                .is_some_and(|text| !text.is_empty()),
+            "Traditional Chinese has no translation for {english:?}"
+        );
+    }
+
     #[test]
     fn templates_keep_their_placeholder_in_every_language() {
         for (english, translated) in all_translations() {
@@ -615,6 +729,24 @@ mod tests {
                         "translation of {english:?} lost its placeholder: {translation:?}"
                     );
                 }
+            }
+        }
+        for (language, entries) in extra_language_entries() {
+            for (english, translation) in entries {
+                if english.contains("{}") {
+                    assert!(
+                        translation.contains("{}"),
+                        "{language} translation of {english:?} lost its placeholder: {translation:?}"
+                    );
+                }
+            }
+        }
+        for (english, translation) in super::traditional_chinese::table() {
+            if english.contains("{}") {
+                assert!(
+                    translation.contains("{}"),
+                    "Traditional Chinese translation of {english:?} lost its placeholder: {translation:?}"
+                );
             }
         }
     }
@@ -629,6 +761,7 @@ mod tests {
         include_str!("../rune_ui/explainer.rs"),
         include_str!("../rune_ui/fun.rs"),
         include_str!("../rune_ui/general.rs"),
+        include_str!("../rune_ui/general/chinese.rs"),
         include_str!("../rune_ui/general/extra_shortcuts.rs"),
         include_str!("../rune_ui/general/page.rs"),
         include_str!("../rune_ui/find_popover.rs"),
@@ -653,8 +786,12 @@ mod tests {
         include_str!("../rune_ui/macos_host.rs"),
         include_str!("../rune_ui/meeting_capsules.rs"),
         include_str!("../rune_ui/meeting_capsules/call_ended.rs"),
+        include_str!("../rune_ui/meeting_capsules/panel.rs"),
+        include_str!("../rune_ui/meeting_capsules/radar.rs"),
         include_str!("../rune_ui/meetings.rs"),
+        include_str!("../rune_ui/meetings/radar_terms.rs"),
         include_str!("../rune_ui/meetings/selection.rs"),
+        include_str!("../rune_ui/meetings/setup.rs"),
         include_str!("../rune_ui/models.rs"),
         include_str!("../rune_ui/found.rs"),
         include_str!("../rune_ui/found_choice.rs"),
@@ -662,6 +799,8 @@ mod tests {
         include_str!("../rune_ui/model_import.rs"),
         include_str!("../rune_ui/modes.rs"),
         include_str!("../rune_ui/modes/neutral_voice.rs"),
+        include_str!("../rune_ui/modes/prompt_rewrite.rs"),
+        include_str!("../rune_ui/modes/short_rewrite.rs"),
         include_str!("../rune_ui/onboarding_kit/first_run.rs"),
         include_str!("../rune_ui/onboarding_kit/flows.rs"),
         include_str!("../rune_ui/onboarding_kit/game.rs"),
@@ -674,15 +813,24 @@ mod tests {
         include_str!("../rune_ui/onboarding_kit/versus.rs"),
         include_str!("../rune_ui/output.rs"),
         include_str!("../rune_ui/screenshot_thumbnail.rs"),
+        include_str!("../rune_ui/screenshot_thumbnail/files.rs"),
         #[cfg(hex_capture)]
         include_str!("../rune_ui/screenshot_thumbnail/card.rs"),
+        #[cfg(hex_capture)]
+        include_str!("../rune_ui/screenshot_thumbnail/trash_zone.rs"),
         #[cfg(hex_capture)]
         include_str!("../rune_ui/captures.rs"),
         #[cfg(hex_capture)]
         include_str!("../rune_ui/screenshot_thumbnail/editor.rs"),
         #[cfg(hex_capture)]
+        include_str!("../rune_ui/screenshot_thumbnail/editor/layers.rs"),
+        #[cfg(hex_capture)]
         include_str!("../rune_ui/screenshot_thumbnail/editor/view.rs"),
         include_str!("../screenshots.rs"),
+        #[cfg(hex_capture)]
+        include_str!("../screenshots/toolbar.rs"),
+        #[cfg(hex_capture)]
+        include_str!("../screenshots/unified.rs"),
         include_str!("../rune_ui/picker.rs"),
         include_str!("../rune_ui/picker/compare.rs"),
         include_str!("../rune_ui/picker/facts.rs"),
@@ -712,7 +860,14 @@ mod tests {
         include_str!("../rune_ui/capture_capsule/undo_ring.rs"),
         #[cfg(hex_capture)]
         include_str!("../rune_ui/capture_capsule/view.rs"),
+        #[cfg(hex_capture)]
+        include_str!("../rune_ui/capture_capsule/picker.rs"),
+        #[cfg(hex_capture)]
+        include_str!("../rune_ui/capture_capsule/picker/unified.rs"),
+        #[cfg(hex_capture)]
+        include_str!("../rune_ui/capture_capsule/toolbar.rs"),
         include_str!("../rune_ui/settings.rs"),
+        include_str!("../rune_ui/sidebar.rs"),
         include_str!("../rune_ui/shortcut_mode.rs"),
         include_str!("../rune_ui/sound_sets.rs"),
         include_str!("../rune_ui/calls.rs"),
@@ -732,6 +887,8 @@ mod tests {
         include_str!("../windows/app.rs"),
         include_str!("../windows/rune.rs"),
         include_str!("../rune_hud.rs"),
+        include_str!("../rune_hud/hover_lock.rs"),
+        include_str!("../voice_remote/hud.rs"),
     ];
 
     /// The string literals passed to `tr`, `tr_fill`, and `tr_named`.
@@ -766,20 +923,39 @@ mod tests {
     }
 
     #[test]
+    fn every_interface_string_has_every_language_table() {
+        let keys: std::collections::HashSet<&str> =
+            all_translations().map(|(english, _)| *english).collect();
+        for (language, table) in extra_language_tables() {
+            let missing: Vec<&str> = keys
+                .iter()
+                .copied()
+                .filter(|english| table.get(english).is_none_or(|text| text.is_empty()))
+                .collect();
+            assert!(missing.is_empty(), "no {language} for {missing:?}");
+            let stale: Vec<&str> = table
+                .keys()
+                .copied()
+                .filter(|english| !keys.contains(english))
+                .collect();
+            assert!(stale.is_empty(), "stale {language} keys: {stale:?}");
+        }
+        let traditional = super::traditional_chinese::table();
+        let missing: Vec<&str> = keys
+            .iter()
+            .copied()
+            .filter(|english| traditional.get(english).is_none_or(String::is_empty))
+            .collect();
+        assert!(missing.is_empty(), "no Traditional Chinese for {missing:?}");
+    }
+
+    #[test]
     fn every_translated_string_has_every_language() {
         let table: std::collections::HashMap<_, _> = all_translations().copied().collect();
         let mut checked = 0;
         for source in SOURCES {
             for literal in translated_literals(source) {
-                let translations = table
-                    .get(literal.as_str())
-                    .unwrap_or_else(|| panic!("{literal:?} has no translations"));
-                assert!(
-                    translations
-                        .iter()
-                        .all(|translation| !translation.is_empty()),
-                    "{literal:?} is missing a language"
-                );
+                assert_every_language(&table, literal.as_str());
                 checked += 1;
             }
         }
@@ -791,15 +967,14 @@ mod tests {
     #[test]
     fn the_refused_paste_notice_has_every_language() {
         let table: std::collections::HashMap<_, _> = all_translations().copied().collect();
-        let translations = table
-            .get(crate::paste::POST_EVENT_REFUSED)
-            .expect("the refused paste notice is translated");
-        assert!(
-            translations
-                .iter()
-                .all(|translation| !translation.is_empty()),
-            "the refused paste notice is missing a language"
-        );
+        assert_every_language(&table, crate::paste::POST_EVENT_REFUSED);
+    }
+
+    /// The blocked Windows paste notice is looked up through a constant too.
+    #[test]
+    fn the_blocked_windows_paste_notice_has_every_language() {
+        let table: std::collections::HashMap<_, _> = all_translations().copied().collect();
+        assert_every_language(&table, crate::paste::WINDOWS_PASTE_BLOCKED);
     }
 
     /// Labs › Confirm long cancels' notice is looked up through a constant
@@ -807,22 +982,7 @@ mod tests {
     #[test]
     fn the_confirm_cancel_notice_has_every_language() {
         let table: std::collections::HashMap<_, _> = all_translations().copied().collect();
-        let translations = table
-            .get(crate::dictation::cancel_confirm::NOTICE)
-            .expect("the confirm cancel notice is translated");
-        assert!(
-            translations
-                .iter()
-                .all(|translation| !translation.is_empty())
-        );
-        for language in [
-            super::french::table(),
-            super::portuguese::table(),
-            super::russian::table(),
-            super::hungarian::table(),
-        ] {
-            assert!(language.contains_key(crate::dictation::cancel_confirm::NOTICE));
-        }
+        assert_every_language(&table, crate::dictation::cancel_confirm::NOTICE);
     }
 
     /// The sound picker translates each set's name and character, which are
@@ -835,21 +995,14 @@ mod tests {
             .into_iter()
             .flat_map(|set| [set.name(), set.character()]);
         for english in strings {
-            let translations = table
-                .get(english)
-                .unwrap_or_else(|| panic!("{english:?} has no translations"));
-            assert!(
-                translations
-                    .iter()
-                    .all(|translation| !translation.is_empty())
-            );
+            assert_every_language(&table, english);
         }
     }
 
     /// Each Labs card translates its feature's title and line, and each
     /// group header its title (`labs::Feature::title`, `summary`,
     /// `labs::Group::title`), which are not literals at the
-    /// call. Playground keeps its English name.
+    /// call.
     #[test]
     fn every_lab_card_string_has_every_language() {
         use crate::labs::Feature;
@@ -857,18 +1010,9 @@ mod tests {
         let strings = Feature::ALL
             .into_iter()
             .flat_map(|feature| [feature.title(), feature.summary()])
-            .chain(crate::labs::Group::ALL.map(crate::labs::Group::title))
-            .filter(|english| *english != "Playground");
+            .chain(crate::labs::Group::ALL.map(crate::labs::Group::title));
         for english in strings {
-            let translations = table
-                .get(english)
-                .unwrap_or_else(|| panic!("{english:?} has no translations"));
-            assert!(
-                translations
-                    .iter()
-                    .all(|translation| !translation.is_empty()),
-                "{english:?} is missing a language"
-            );
+            assert_every_language(&table, english);
         }
     }
 
@@ -878,37 +1022,11 @@ mod tests {
     #[test]
     fn both_special_key_summaries_have_every_language() {
         let table: std::collections::HashMap<_, _> = all_translations().copied().collect();
-        let others = [
-            ("French", super::french::table()),
-            ("Portuguese", super::portuguese::table()),
-            ("Russian", super::russian::table()),
-            ("Hungarian", super::hungarian::table()),
-        ];
         for english in [
             "Use Menu, Pause, or Scroll Lock as a shortcut by itself, such as Caps Lock remapped to Menu",
-            "Use Caps Lock, Insert, Home, End, Page Up, or Page Down as a shortcut by itself",
+            "Use Insert, Home, End, Page Up, or Page Down as a shortcut by itself",
         ] {
-            let translations = table
-                .get(english)
-                .unwrap_or_else(|| panic!("{english:?} has no translations"));
-            assert!(
-                translations
-                    .iter()
-                    .all(|translation| !translation.is_empty()),
-                "{english:?} is missing a language"
-            );
-            for (language, table) in &others {
-                assert!(
-                    table.get(english).is_some_and(|text| !text.is_empty()),
-                    "{language} has no {english:?}"
-                );
-            }
-            assert!(
-                super::traditional_chinese::table()
-                    .get(english)
-                    .is_some_and(|text| !text.is_empty()),
-                "Traditional Chinese has no {english:?}"
-            );
+            assert_every_language(&table, english);
         }
     }
 
@@ -919,15 +1037,7 @@ mod tests {
         use crate::desktop::host::ListenerStatus;
         let table: std::collections::HashMap<_, _> = all_translations().copied().collect();
         for english in ListenerStatus::ALL.into_iter().map(ListenerStatus::name) {
-            let translations = table
-                .get(english)
-                .unwrap_or_else(|| panic!("{english:?} has no translations"));
-            assert!(
-                translations
-                    .iter()
-                    .all(|translation| !translation.is_empty()),
-                "{english:?} is missing a language"
-            );
+            assert_every_language(&table, english);
         }
     }
 
@@ -938,15 +1048,7 @@ mod tests {
         use crate::app_settings::AppearanceTheme;
         let table: std::collections::HashMap<_, _> = all_translations().copied().collect();
         for english in AppearanceTheme::ALL.into_iter().map(AppearanceTheme::name) {
-            let translations = table
-                .get(english)
-                .unwrap_or_else(|| panic!("{english:?} has no translations"));
-            assert!(
-                translations
-                    .iter()
-                    .all(|translation| !translation.is_empty()),
-                "{english:?} is missing a language"
-            );
+            assert_every_language(&table, english);
         }
     }
 
@@ -960,21 +1062,13 @@ mod tests {
             .into_iter()
             .flat_map(|style| [style.name(), style.hint()])
         {
-            let translations = table
-                .get(english)
-                .unwrap_or_else(|| panic!("{english:?} has no translations"));
-            assert!(
-                translations
-                    .iter()
-                    .all(|translation| !translation.is_empty()),
-                "{english:?} is missing a language"
-            );
+            assert_every_language(&table, english);
         }
     }
 
     #[test]
     fn named_placeholders_survive_translation() {
-        for (english, translated) in all_translations() {
+        let assert_named = |language: &str, english: &str, translation: &str| {
             let names = english
                 .split('{')
                 .skip(1)
@@ -982,13 +1076,24 @@ mod tests {
                 .map(|(name, _)| name)
                 .filter(|name| !name.is_empty());
             for name in names {
-                for translation in translated {
-                    assert!(
-                        translation.contains(&format!("{{{name}}}")),
-                        "translation of {english:?} lost {{{name}}}: {translation:?}"
-                    );
-                }
+                assert!(
+                    translation.contains(&format!("{{{name}}}")),
+                    "{language} translation of {english:?} lost {{{name}}}: {translation:?}"
+                );
             }
+        };
+        for (english, translated) in all_translations() {
+            for translation in translated {
+                assert_named("six-column", english, translation);
+            }
+        }
+        for (language, entries) in extra_language_entries() {
+            for (english, translation) in entries {
+                assert_named(language, english, translation);
+            }
+        }
+        for (english, translation) in super::traditional_chinese::table() {
+            assert_named("Traditional Chinese", english, translation);
         }
     }
 
@@ -1000,6 +1105,15 @@ mod tests {
                 seen.insert(english),
                 "duplicate translation key {english:?}"
             );
+        }
+        for (language, entries) in extra_language_entries() {
+            let mut seen = std::collections::HashSet::new();
+            for (english, _) in entries {
+                assert!(
+                    seen.insert(english),
+                    "duplicate {language} translation key {english:?}"
+                );
+            }
         }
     }
 }

@@ -31,7 +31,7 @@ use windows::Win32::Media::Audio::{eCapture, eRender};
 
 use super::SAMPLE_RATE;
 use super::audio_source::{SourceChoice, effective};
-use super::capture::{LiveSource, MIX_HOLD, POLL_INTERVAL, PacketSink, To16k, mix};
+use super::capture::{LiveSource, MIX_HOLD, Mixer, POLL_INTERVAL, PacketSink, To16k, mix};
 use super::loopback_route::{self, Choice};
 use crate::microphone_activity::{
     EndpointSessions, active_endpoint_sessions, process_canonical_bundle_id,
@@ -241,6 +241,7 @@ struct Output {
 /// The chosen outputs through WASAPI loopback, downmixed to mono and mixed.
 struct LoopbackSource {
     outputs: Vec<Output>,
+    mixer: Mixer,
     buffers: Receiver<(usize, Vec<f32>)>,
     errors: Receiver<(usize, String)>,
     /// Every listed output's endpoint at open, for the every-output check.
@@ -319,6 +320,7 @@ impl LoopbackSource {
         );
         Ok(Self {
             outputs: opened,
+            mixer: Mixer::default(),
             buffers,
             errors,
             listed,
@@ -494,6 +496,9 @@ impl LiveSource for LoopbackSource {
         }
         if self.route_checked.elapsed() >= ROUTE_CHECK {
             self.route_checked = Instant::now();
+            if self.outputs.iter().any(|output| output.stream.is_none()) {
+                return Err("an invalidated output needs reopening".into());
+            }
             if let Some(reason) = self.route_change() {
                 return Err(reason.into());
             }
@@ -509,7 +514,11 @@ impl LiveSource for LoopbackSource {
                     .iter_mut()
                     .map(|output| &mut output.pending)
                     .collect::<Vec<_>>();
-                sink.send(SAMPLE_RATE, mix(&mut pending, MIX_HOLD), None);
+                sink.send(
+                    SAMPLE_RATE,
+                    self.mixer.mix(&mut pending, Instant::now()),
+                    None,
+                );
                 Ok(())
             }
             Err(mpsc::RecvTimeoutError::Timeout) => Ok(()),
@@ -683,7 +692,7 @@ pub(crate) fn reveal(path: &Path) {
         .raw_arg(super::explorer_select(&path))
         .spawn()
     {
-        tracing::error!(%error, "could not reveal meeting file");
+        tracing::error!(%error, "could not reveal the file");
     }
 }
 
@@ -702,7 +711,7 @@ pub(crate) fn open_folder(path: &Path) {
 }
 
 /// Moves `path` to the Recycle Bin, where it can be restored.
-pub(super) fn move_to_trash(path: &Path) -> Result<()> {
+pub(crate) fn move_to_trash(path: &Path) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::Shell::{
         FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW,

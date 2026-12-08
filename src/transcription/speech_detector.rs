@@ -40,6 +40,51 @@ static DOWNLOAD_STARTED: AtomicBool = AtomicBool::new(false);
 #[cfg_attr(test, allow(dead_code))]
 static RUN_FAILURE_LOGGED: AtomicBool = AtomicBool::new(false);
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum SpeechDetection {
+    /// The detector is unavailable, so callers keep their fallback behavior.
+    Unavailable,
+    /// The detector ran and heard no speech inside the clip.
+    Silent,
+    /// The detector ran and heard speech spanning `start_sample..end_sample`.
+    Speech(Range<usize>),
+}
+
+/// Runs the detector once on 16 kHz mono `samples`, distinguishing an
+/// unavailable detector from silence and returning the detected speech sample
+/// span when speech is present.
+pub(crate) fn detect_speech(samples: &[f32]) -> SpeechDetection {
+    #[cfg(test)]
+    {
+        if let Some(verdict) = BOUNDS_OVERRIDE.with(|current| current.get()) {
+            return match verdict {
+                Some((start, end)) => {
+                    bounds([(start as i64, end as i64)].into_iter(), samples.len())
+                        .map_or(SpeechDetection::Silent, SpeechDetection::Speech)
+                }
+                None => SpeechDetection::Silent,
+            };
+        }
+        match OVERRIDE.with(|verdict| verdict.get()) {
+            Some(false) => SpeechDetection::Silent,
+            Some(true) | None => SpeechDetection::Unavailable,
+        }
+    }
+    #[cfg(not(test))]
+    {
+        let Some(segments) = heard(samples) else {
+            return SpeechDetection::Unavailable;
+        };
+        bounds(
+            segments
+                .iter()
+                .map(|segment| (segment.start_sample, segment.end_sample)),
+            samples.len(),
+        )
+        .map_or(SpeechDetection::Silent, SpeechDetection::Speech)
+    }
+}
+
 /// Whether 16 kHz mono `samples` contain speech, or `None` when the detector
 /// is not available and the caller should keep its current behavior.
 pub(crate) fn contains_speech(samples: &[f32]) -> Option<bool> {
@@ -52,6 +97,25 @@ pub(crate) fn contains_speech(samples: &[f32]) -> Option<bool> {
     {
         heard(samples).map(|segments| !segments.is_empty())
     }
+}
+
+/// A clip whose every sample stays under this peak (about -80 dBFS, three
+/// steps of 16-bit audio) is digital silence: a muted or disconnected
+/// microphone. Quiet speech sits tens of decibels above it.
+const DIGITAL_SILENCE_PEAK: f32 = 1.0e-4;
+
+/// Whether 16 kHz mono `samples` are digital silence, which needs no detector
+/// to rule out speech.
+fn digital_silence(samples: &[f32]) -> bool {
+    samples
+        .iter()
+        .all(|sample| sample.abs() < DIGITAL_SILENCE_PEAK)
+}
+
+/// Whether `samples` surely hold no speech: digital silence, or the detector
+/// heard none. Without the detector only digital silence is ruled out.
+pub(crate) fn holds_no_speech(samples: &[f32]) -> bool {
+    digital_silence(samples) || contains_speech(samples) == Some(false)
 }
 
 /// Recovery never starts a download, and fails closed without a detector.
@@ -243,6 +307,8 @@ fn segments(session: &mut VadSession, samples: &[f32]) -> Result<Vec<VadSegment>
 #[cfg(test)]
 thread_local! {
     static OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static BOUNDS_OVERRIDE: std::cell::Cell<Option<Option<(usize, usize)>>> =
+        const { std::cell::Cell::new(None) };
     static DOWNLOAD_REQUESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -269,6 +335,24 @@ impl Drop for OverrideGuard {
     }
 }
 
+/// Makes `detect_speech` return `bounds` (`Some(range)` for speech or `None`
+/// for silence) on this thread until the guard drops.
+#[cfg(test)]
+pub(crate) fn override_bounds_for_test(bounds: Option<Range<usize>>) -> BoundsOverrideGuard {
+    let encoded = Some(bounds.map(|range| (range.start, range.end)));
+    BoundsOverrideGuard(BOUNDS_OVERRIDE.with(|current| current.replace(encoded)))
+}
+
+#[cfg(test)]
+pub(crate) struct BoundsOverrideGuard(Option<Option<(usize, usize)>>);
+
+#[cfg(test)]
+impl Drop for BoundsOverrideGuard {
+    fn drop(&mut self) {
+        BOUNDS_OVERRIDE.with(|current| current.set(self.0));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,6 +364,21 @@ mod tests {
             assert_eq!(contains_speech(&[0.0; 16_000]), Some(false));
         }
         assert_eq!(contains_speech(&[0.0; 16_000]), None);
+    }
+
+    #[test]
+    fn digital_silence_holds_no_speech_without_the_detector() {
+        let _unavailable = override_for_test(None);
+        assert!(holds_no_speech(&[0.0; 16_000]), "a muted microphone");
+        let mut one_step = [0.0; 16_000];
+        one_step[8_000] = 1.0 / 32_767.0;
+        assert!(holds_no_speech(&one_step), "one step of 16-bit noise");
+        // A whisper around -60 dBFS is quiet audio, never digital silence.
+        assert!(!holds_no_speech(&[0.001; 16_000]));
+        let _speech = override_for_test(Some(true));
+        assert!(holds_no_speech(&[0.0; 16_000]), "the level decides first");
+        let _silent = override_for_test(Some(false));
+        assert!(holds_no_speech(&[0.25; 16_000]), "the detector heard none");
     }
 
     #[test]

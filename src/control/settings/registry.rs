@@ -120,11 +120,12 @@ pub(super) const KEYS: &[Key] = &[
             "signature",
             "click",
             "soft",
+            "rise_and_fall",
             "wood",
             "analog",
             "thock",
         ]),
-        "Which sounds play; classic (Classic keys) is the default, signature selects Kalimba",
+        "Which sounds play; classic (Classic keys) is the default, signature selects Kalimba, rise_and_fall plays only with labs.rise_and_fall_sounds on",
     ),
     optional(
         "microphone",
@@ -238,20 +239,20 @@ pub(super) const KEYS: &[Key] = &[
     optional(
         "screenshots.record_hotkey",
         Kind::Shortcut(HotkeySlot::ScreenshotRecord),
-        "Labs: opens the recording toolbar (area, window, or full screen, and its audio), \
-         and press it again to stop; command+shift+5 by default, none turns it off (macOS, \
-         with labs.screenshots and capture.enabled)",
+        "Labs: opens the recording toolbar or unified capture bar (area, window, or full \
+         screen, and its audio), and press it again to stop; command+shift+5 by default, \
+         none turns it off (macOS, with labs.screenshots and capture.enabled)",
     ),
     optional(
         "screenshots.folder",
         Kind::Path,
-        "Labs: folder screenshots are saved to; none uses the Desktop (macOS)",
+        "Labs: folder screenshots are saved to; none uses ~/Pictures/Hex (macOS)",
     ),
     key(
         "screenshots.scale_to_1x",
         Kind::Bool,
         "Labs: record a Retina display at its size in points, a quarter of the pixels; \
-         on by default (macOS)",
+         off by default (macOS)",
     ),
     key(
         "screenshots.max_resolution",
@@ -285,7 +286,8 @@ pub(super) const KEYS: &[Key] = &[
     key(
         "screenshots.record_kind",
         Kind::Choice(&["area", "window", "screen"]),
-        "Labs: what the recording toolbar records, as last chosen; area by default (macOS)",
+        "Labs: what screen recording captures (area, window, or screen), as last chosen in \
+         the recording toolbar or unified capture bar; area by default (macOS)",
     ),
     key(
         "screenshots.record_microphone",
@@ -315,6 +317,32 @@ pub(super) const KEYS: &[Key] = &[
         Kind::Text,
         "The dictation language",
         MODEL_CHANGE,
+    ),
+    key(
+        "chinese_script",
+        Kind::Choice(&["simplified", "traditional_tw", "traditional_hk"]),
+        "How Chinese dictation writes characters: simplified (the default), \
+         traditional_tw (Taiwan), or traditional_hk (Hong Kong)",
+    ),
+    key(
+        "cjk_spacing",
+        Kind::Bool,
+        "Put a space between Chinese characters and English words or numbers; on by default",
+    ),
+    key(
+        "clean_up_what_i_say",
+        Kind::Bool,
+        "Clean up English dictations on this computer: removes ums, repeats, and spoken self-corrections and writes spoken numbers, emails, and links as text; on by default",
+    ),
+    key(
+        "screen_vocabulary",
+        Kind::Bool,
+        "Use names and terms visible in the focused window as temporary vocabulary for each dictation; on by default (macOS)",
+    ),
+    key(
+        "learn_from_corrections",
+        Kind::Bool,
+        "Add names corrected in text Hex just pasted to Vocabulary, watching only that field for up to 5 minutes; on by default, nothing leaves this Mac (macOS)",
     ),
     read_only(
         "transcription_recents",
@@ -368,9 +396,10 @@ pub(super) const KEYS: &[Key] = &[
         "Labs: provisional words in the focused text field as an underlined input-method preedit, and the final text typed there instead of pasted (Linux Wayland)",
     ),
     key(
-        "labs.live_chapters",
+        "labs.meeting_api_status",
         Kind::Bool,
-        "Labs: chapter meeting transcripts while recording",
+        "Labs: apps using Hex's local API can read a recording meeting's microphone and system \
+         levels (GET /meetings/active/levels) and the final transcript's progress in status",
     ),
     key(
         "labs.stop_any_call_recording",
@@ -379,11 +408,6 @@ pub(super) const KEYS: &[Key] = &[
          microphone and goes quiet, without Stop when the call ends, which keeps governing \
          Always record; on macOS a calendar reminder's recording stops too; a recording \
          started by hand watches the one call app on the microphone when it starts",
-    ),
-    key(
-        "labs.playground",
-        Kind::Bool,
-        "Labs: the scene and story browser in the window",
     ),
     key(
         "labs.vocabulary_files",
@@ -395,16 +419,6 @@ pub(super) const KEYS: &[Key] = &[
         Kind::Bool,
         "Labs: the menu bar's Vocabulary submenu lists the last five saved terms and offers \
          Add term… and Open vocabulary… (macOS)",
-    ),
-    key(
-        "labs.screen_vocabulary",
-        Kind::Bool,
-        "Labs: use names and terms visible in the focused window as temporary vocabulary for each dictation (macOS)",
-    ),
-    key(
-        "labs.learn_from_corrections",
-        Kind::Bool,
-        "Labs: add names corrected in text Hex just pasted to Vocabulary, watching only that field for up to 5 minutes; nothing leaves this Mac (macOS)",
     ),
     key(
         "labs.cursor_context",
@@ -435,6 +449,21 @@ pub(super) const KEYS: &[Key] = &[
         "labs.keep_microphone_open_seconds",
         Kind::NumberChoice(&["30", "60", "180", "300", "1800"]),
         "Seconds the microphone stays open after a dictation with Labs › Keep mic open after dictating on: 30 s, 1, 3, 5, or 30 minutes",
+    ),
+    key(
+        "labs.keep_bluetooth_mic_warm",
+        Kind::Bool,
+        "Labs: keep a Bluetooth headset's microphone open between dictations so recording starts right away without Bluetooth profile switching; headset audio quality stays active while open (macOS)",
+    ),
+    key(
+        "labs.airpods_direct_capture",
+        Kind::Bool,
+        "Labs: capture dictation audio directly from connected AirPods over Bluetooth L2CAP/DoAP without switching stereo A2DP playback into hands-free call audio (Linux)",
+    ),
+    key(
+        "labs.airpods_stereo",
+        Kind::Bool,
+        "Labs: keep supported AirPods in 48 kHz stereo with faster microphone startup while Hex uses them to dictate, instead of switching to call-quality mono (macOS)",
     ),
     key(
         "labs.keep_on_clipboard",
@@ -475,6 +504,16 @@ pub(super) const KEYS: &[Key] = &[
         "labs.neutral_voice",
         Kind::Bool,
         "Labs: rewrite dictations in chosen modes into plain, neutral wording on this Mac, so your writing style doesn't show (macOS)",
+    ),
+    key(
+        "labs.prompt_rewrite",
+        Kind::Bool,
+        "Labs: turn dictations in chosen modes into a short prompt for coding agents on this Mac: the goal, then constraints, done when, and open questions (macOS)",
+    ),
+    key(
+        "labs.skip_short_rewrites",
+        Kind::Bool,
+        "Labs: paste dictations shorter than a mode's word cutoff without the OpenCode rewrite; set the cutoff for each mode in Modes",
     ),
     key(
         "labs.second_dictation_shortcut",
@@ -650,6 +689,21 @@ pub(super) const KEYS: &[Key] = &[
         "Labs: while a dictation records and processes, the recording indicator sits just below the mouse pointer, or above it near the screen's bottom, and stays inside the screen; Hidden still hides it, and turning it off restores the Top or Bottom position (macOS)",
     ),
     key(
+        "labs.liquid_glass_hud",
+        Kind::Bool,
+        "Labs: give the dictation HUD and Hex's other floating panels one smoked Liquid Glass shell with a hairline edge, show the HUD at once when recording starts, and add a hover control that locks a held dictation hands-free and submits it once locked; processing stays stock (macOS)",
+    ),
+    key(
+        "labs.classic_indicator",
+        Kind::Bool,
+        "Labs: draw the dictation indicator as Hex's classic slim red recording bar, morphing into a small blue or violet orb while transcribing and processing; off, Dot scope draws as usual",
+    ),
+    key(
+        "labs.rise_and_fall_sounds",
+        Kind::Bool,
+        "Labs: list Rise and fall in Sounds and play it when chosen (a rising start and a lower, falling stop); off, a saved rise_and_fall plays classic",
+    ),
+    key(
         "labs.skip_pauses",
         Kind::Bool,
         "Labs: a dictation transcribed as a whole clip hears only the start and end of each long pause, so slow computers paste sooner (Linux and Windows)",
@@ -690,6 +744,36 @@ pub(super) const KEYS: &[Key] = &[
         "Labs: Annotate gains an Agents section that writes the hex-annotate skill into Claude Code, Codex, OpenCode, or Pi, copies the npx skills add command, and on macOS links hex onto PATH without replacing another program's hex (macOS, Linux, Windows)",
     ),
     key(
+        "labs.annotate_last_session",
+        Kind::Bool,
+        "Labs: a capture's suggestions lead with the session the last capture of the same site, terminal folder or app was sent to by hand in the past day; a suggestion only, never sent on its own, and saved rules still decide first (macOS, Linux, Windows)",
+    ),
+    key(
+        "labs.annotate_repeat_send",
+        Kind::Bool,
+        "Labs: a capture made within five minutes of sending one of the same site, terminal folder or app to a session by hand is sent to that session after the Undo countdown, and each send keeps the run going; Undo ends the run, and saved rules still decide first (macOS, Linux, Windows)",
+    ),
+    key(
+        "labs.annotate_arrow_suggestions",
+        Kind::Bool,
+        "Labs: a finished capture with sessions to offer opens its top five, most likely first; Up and Down move the highlight, Return sends to it (Shift-Return also saves a rule), and Escape or a click away folds the list and gives the keys back to the app in front (macOS)",
+    ),
+    key(
+        "labs.screenshot_auto_close",
+        Kind::Bool,
+        "Labs: with Screenshots on, a shot's or recording's card in the corner closes by itself after resting five seconds with the pointer off it and not open in the editor; Restore Last Capture brings it back, and off, cards stay until closed (macOS)",
+    ),
+    key(
+        "labs.unified_capture",
+        Kind::Bool,
+        "Labs: with Screenshots on, one capture bar in the picker (Screenshot or Record; Area, Window, or Full screen), no dim before a drag, Shift alone starts Annotate on the window under the pointer, and a Trash target shows while a card is dragged (macOS)",
+    ),
+    key(
+        "labs.annotate_shortcut_pastes",
+        Kind::Bool,
+        "Labs: pressing the Annotate shortcut while a finished capture's capsule shows Paste, with no list open, pastes it into the app in front as clicking Paste does; the next press records, and a capsule with a suggestion still opens the search (macOS)",
+    ),
+    key(
         "labs.gnome_clipboard_restore",
         Kind::Bool,
         "Labs: on Wayland desktops without data-control, such as GNOME, a paste restores the previous clipboard through XWayland while it is already running (Linux)",
@@ -715,19 +799,29 @@ pub(super) const KEYS: &[Key] = &[
         "Labs: on Wayland, a screen capture records the monitor under the pointer, and each monitor keeps its own screen-cast choice (Linux)",
     ),
     key(
-        "labs.meeting_import",
-        Kind::Bool,
-        "Labs: Meetings offers Import audio…, so a local audio file is transcribed and kept as a meeting (macOS)",
-    ),
-    key(
-        "labs.transcript_edits",
-        Kind::Bool,
-        "Labs: a saved meeting's transcript offers selecting lines and deleting them, and later summaries, copies, search, and the Markdown file use what's left",
-    ),
-    key(
         "labs.meeting_microphone_mute",
         Kind::Bool,
         "Labs: while a meeting records, Mute microphone leaves Hex's microphone out of the recording and Unmute microphone puts it back; the call's own audio keeps recording and transcribing (macOS)",
+    ),
+    key(
+        "labs.meeting_radar",
+        Kind::Bool,
+        "Labs: mute call playback to your ears while Hex keeps recording and transcribing, and alert on watched names or topics in remote speech (macOS, developer builds)",
+    ),
+    key(
+        "labs.meeting_radar_terms",
+        Kind::Json,
+        "Labs: watched names or topics for Meeting radar, as a JSON list of strings or comma-separated text (macOS, developer builds)",
+    ),
+    key(
+        "labs.meet_app_speaker_names",
+        Kind::Bool,
+        "Labs: with meetings.speaker_names on, while a meeting records a call in the installed Google Meet app, Hex reads who the app's window shows speaking, through UI Automation, and names remote speakers in the transcript; browser tabs are never read (Windows)",
+    ),
+    key(
+        "labs.hide_meeting_menu_bar_timer",
+        Kind::Bool,
+        "Labs: while a meeting records, hide the elapsed-time timer beside Hex's icon in the menu bar; the recording icon and the timer inside the menu stay (macOS)",
     ),
     key(
         "labs.meeting_indicator_display",
@@ -817,6 +911,18 @@ pub(super) const KEYS: &[Key] = &[
          Resume; a restart starts unpaused (macOS)",
     ),
     key(
+        "labs.dictation_menu",
+        Kind::Bool,
+        "Labs: the menu bar offers Start Dictation, or Stop Dictation while one records, which \
+         does what the dictation shortcut and `hex dictation toggle` do (macOS)",
+    ),
+    key(
+        "labs.voice_remote",
+        Kind::Bool,
+        "Labs: short standalone spoken commands scroll and switch OpenCode sessions silently \
+         with a brief HUD echo instead of pasting (macOS, developer builds)",
+    ),
+    key(
         "labs.voice_prompt",
         Kind::Bool,
         "Labs: a spoken phrase inside a dictation hands the mode's OpenCode model a one-off \
@@ -894,9 +1000,24 @@ pub(super) const KEYS: &[Key] = &[
         "Labs: which source labs.meeting_audio_source records, as \"all\", {\"app\":{id,name}}, or {\"output\":{id,name}}; all by default",
     ),
     key(
+        "labs.meeting_shortcut",
+        Kind::Bool,
+        "Labs: meetings.hotkey starts a meeting recording when idle and stops the active one when recording",
+    ),
+    key(
+        "labs.meeting_lifecycle_events",
+        Kind::Bool,
+        "Labs: hex status and /control also name a transcribing meeting's id, and GET /meetings/events?events=lifecycle also streams meeting.starting, started, stopping, transcribing, discarded, and failed (ids only)",
+    ),
+    key(
         "meetings.enabled",
         Kind::Bool,
-        "Labs: Meetings (beta), call detection, recording, and transcripts",
+        "Meetings: call detection, recording, and transcripts",
+    ),
+    optional(
+        "meetings.hotkey",
+        Kind::Shortcut(HotkeySlot::Meeting),
+        "Labs: shortcut to start or stop recording a meeting (with meetings.enabled and labs.meeting_shortcut); none (the default) leaves it unbound",
     ),
     optional(
         "meetings.output_folder",
@@ -937,6 +1058,16 @@ pub(super) const KEYS: &[Key] = &[
         "meetings.audio_retention",
         Kind::Choice(&["day", "week", "month", "forever"]),
         "How long finished meetings keep their audio while their transcripts, notes, summary, and Markdown stay; none follows meetings.retention",
+    ),
+    key(
+        "meetings.speaker_names",
+        Kind::Bool,
+        "Name remote speakers in meeting transcripts from Slack huddles, using ephemeral in-memory voiceprints that never touch disk; on by default (macOS and Windows)",
+    ),
+    key(
+        "meetings.live_chapters",
+        Kind::Bool,
+        "Split a meeting's text into chapters while it records; on by default",
     ),
     key(
         "meetings.stop_when_call_ends",
@@ -1037,7 +1168,7 @@ pub(super) const KEYS: &[Key] = &[
     optional(
         "ui_language",
         Kind::Choice(&[
-            "en", "pl", "zh", "zh-Hant", "ja", "de", "es", "uk", "pt", "fr", "ru", "hu",
+            "en", "pl", "zh", "zh-Hant", "ja", "de", "es", "uk", "pt", "fr", "ru", "hu", "tr",
         ]),
         "Interface language; none follows the system",
     ),
@@ -1107,15 +1238,19 @@ pub(super) const CAPTURE_KEYS: &[Key] = &[
         "Days a capture is kept; none keeps it",
     ),
     key(
-        "capture.capsule_flow",
-        Kind::Choice(&["list", "toast", "menu_bar", "cursor", "notch"]),
-        "How the capture capsule offers where to send a capture (prototypes): a list, a \
-         one-line toast, the menu bar, a card at the pointer, or a notch",
-    ),
-    key(
         "capture.routing",
         Kind::Json,
-        "Where captures go among OpenCode sessions: Scrawl's router settings (autoSend, sites, apps, smartRouting, …) as a JSON object",
+        "Where captures go among OpenCode sessions: router settings (autoSend, sites, apps, smartRouting, …) as a JSON object",
+    ),
+    optional(
+        "capture.routing.agent_host",
+        Kind::Text,
+        "SSH host running OpenCode when sessions live on another computer; none uses this computer",
+    ),
+    optional(
+        "capture.routing.agent_opencode",
+        Kind::Text,
+        "The `opencode` command on `capture.routing.agent_host`; none uses direct HTTP over SSH (falling back to `opencode`)",
     ),
     key(
         "capture.show_overlays_in_recordings",
@@ -1154,6 +1289,12 @@ pub(super) const RETIRED: &[(&str, &str)] = &[
     ("labs.meeting_notes_file", "meetings.export.notes_file true"),
     ("labs.expire_meeting_audio", "meetings.audio_retention week"),
     ("labs.yearly_stats", "labs.history_stats true"),
+    ("labs.cleanup_tagger", "clean_up_what_i_say true"),
+    ("labs.cleanup_tagger_v2", "clean_up_what_i_say true"),
+    ("labs.screen_vocabulary", "screen_vocabulary true"),
+    ("labs.learn_from_corrections", "learn_from_corrections true"),
+    ("labs.meeting_speaker_names", "meetings.speaker_names true"),
+    ("labs.live_chapters", "meetings.live_chapters true"),
 ];
 
 /// Settings that act only where Hex has a capability (by its
@@ -1161,14 +1302,22 @@ pub(super) const RETIRED: &[(&str, &str)] = &[
 /// window. The first matching prefix decides.
 pub(super) const NEEDS: &[(&str, &str)] = &[
     ("meetings.calendar.", "calendar"),
+    ("meetings.speaker_names", "meeting_speaker_names"),
+    ("labs.meet_app_speaker_names", "meeting_speaker_names"),
     ("meetings.", "meetings"),
-    ("labs.live_chapters", "meetings"),
+    ("labs.meeting_shortcut", "meetings"),
+    ("labs.meeting_lifecycle_events", "meetings"),
     ("labs.stop_any_call_recording", "meetings"),
+    ("labs.meeting_api_status", "meetings"),
     ("labs.meeting_microphone_mute", "meetings"),
+    ("labs.meeting_radar", "meetings"),
+    ("labs.hide_meeting_menu_bar_timer", "meetings"),
     ("labs.meeting_indicator_display", "meetings"),
     ("experimental.hex_microphone", "fun"),
     ("typed_text_hotkey", "typed_text"),
     ("show_dock_icon", "dock_icon"),
+    ("screen_vocabulary", "screen_vocabulary"),
+    ("learn_from_corrections", "learn_from_corrections"),
     ("labs.hide_menu_bar_icon", "dock_icon"),
     ("labs.app_model_switching", "app_model_switching"),
     ("keyboard_model_switching.", "keyboard_model_switching"),

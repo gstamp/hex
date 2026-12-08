@@ -1,27 +1,25 @@
-//! The Meetings pane (macOS beta): recorded calls by day with their status,
-//! search, a detail with notes, the live or final transcript as turns,
-//! Copy transcript, Rename, an overflow menu (copy summary, reveal,
-//! summarize, delete), and the two-step trash confirmation. Recording is
-//! started and stopped from the header, whose `Recordings | Settings` switch
-//! also shows the feature's settings (Call recording, Calendar, Detected
-//! calls). With Meetings off, the pane is the opt-in card alone.
+//! The Meetings pane: recorded calls by day with their status, search, a
+//! detail with notes, the live or final transcript as turns, Copy transcript,
+//! Rename, an overflow menu (copy summary, reveal, summarize, delete), and the
+//! two-step trash confirmation. Recording is started and stopped from the
+//! header, whose `Recordings | Settings` switch also shows the feature's
+//! settings (When a call starts, After a meeting, Export, Advanced). With
+//! Meetings off, the pane shows its one-screen setup.
 //!
-//! The meetings store and controller are macOS-only, so the pane reads
-//! [`Meeting`] values the host loads (formatted with `meeting::day_label`,
-//! `meeting::clock`, and the coalesced transcript) and sends
-//! [`MeetingRequest`]s back. Scenes feed [`MeetingsPane::fixture`].
+//! The pane reads [`Meeting`] values the host or window loads (formatted with
+//! `meeting::day_label`, `meeting::clock`, and the coalesced transcript) and
+//! sends [`MeetingRequest`]s back. Scenes feed [`MeetingsPane::fixture`].
 
 use rune::{El, TextEdit, Tx, col, row, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Loader, Menu as KitMenu,
-    MenuItem, Placement, TextInput,
+    Button, ButtonVariant, ControlSize, Loader, Menu as KitMenu, MenuItem, Placement, TextInput,
 };
 
 use super::controls::{
-    ButtonKind, DESCRIPTION, Paint, button, card, page, pulsing_dot, segmented_tx,
+    ButtonKind, DESCRIPTION, METRICS, Paint, button, card, page, pulsing_dot, segmented_tx,
 };
 use super::list_detail::{self as ld, Item};
-use super::lists::{Tone, dismissible_error_panel, error_panel, tone_tag};
+use super::lists::{Tone, dismissible_error_panel, error_panel, status_pill};
 use super::notes_writer::NotesWriter;
 use super::platform::MeetingRequest;
 use super::{Menu, Ui};
@@ -31,7 +29,9 @@ use crate::desktop::i18n::{tr, tr_fill, tr_named};
 pub(in crate::rune_ui) mod audio_source;
 mod detail;
 mod fixture;
+pub(in crate::rune_ui) mod radar_terms;
 mod selection;
+mod setup;
 
 use detail::*;
 
@@ -63,6 +63,8 @@ impl Status {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Turn {
     pub(super) mine: bool,
+    /// The remote speaker's name, when the meeting could name them.
+    pub(super) name: Option<crate::meeting::SpeakerName>,
     pub(super) start_ms: u64,
     pub(super) text: String,
     /// A silence of 30 s or more before this turn.
@@ -87,10 +89,43 @@ pub(super) struct Chapter {
 
 // Only the macOS host reports the states fixtures do not show.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq)]
 pub(super) enum Transcript {
-    Loaded(Vec<Turn>),
+    Loaded {
+        turns: std::sync::Arc<[Turn]>,
+        /// Lowercased turn texts joined by spaces, built once per loaded transcript.
+        search: std::sync::Arc<str>,
+    },
     Unavailable(String),
+}
+
+impl PartialEq for Transcript {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Loaded { turns: left, .. }, Self::Loaded { turns: right, .. }) => {
+                std::sync::Arc::ptr_eq(left, right) || left == right
+            }
+            (Self::Unavailable(left), Self::Unavailable(right)) => left == right,
+            _ => false,
+        }
+    }
+}
+
+impl Transcript {
+    pub(super) fn loaded(turns: Vec<Turn>) -> Self {
+        let cap = turns.iter().map(|turn| turn.text.len() + 1).sum();
+        let mut search = String::with_capacity(cap);
+        for (index, turn) in turns.iter().enumerate() {
+            if index > 0 {
+                search.push(' ');
+            }
+            search.extend(turn.text.chars().flat_map(char::to_lowercase));
+        }
+        Self::Loaded {
+            turns: turns.into(),
+            search: search.into(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,7 +154,7 @@ pub(super) struct Meeting {
     /// The microphone was digitally silent for part of this recording.
     pub(super) microphone_warning: Option<crate::meeting::TrackWarning>,
     pub(super) transcript: Transcript,
-    pub(super) chapters: Vec<Chapter>,
+    pub(super) chapters: std::sync::Arc<[Chapter]>,
     /// Imported from an audio file (Labs › Import audio): its one track is
     /// labelled Speaker.
     pub(super) imported: bool,
@@ -131,23 +166,27 @@ pub(super) struct Meeting {
 impl Meeting {
     fn turns(&self) -> &[Turn] {
         match &self.transcript {
-            Transcript::Loaded(turns) => turns,
+            Transcript::Loaded { turns, .. } => turns,
             Transcript::Unavailable(_) => &[],
         }
     }
 
-    fn searchable(&self) -> String {
-        let mut text = format!(
+    fn matches_query(&self, query: &str) -> bool {
+        if query.is_empty() {
+            return true;
+        }
+        if let Transcript::Loaded { search, .. } = &self.transcript
+            && search.contains(query)
+        {
+            return true;
+        }
+        let header = format!(
             "{} {} {}",
             self.title,
             self.app.as_deref().unwrap_or_default(),
             self.summary.as_deref().unwrap_or_default()
         );
-        for turn in self.turns() {
-            text.push(' ');
-            text.push_str(&turn.text);
-        }
-        text.to_lowercase()
+        header.to_lowercase().contains(query)
     }
 }
 
@@ -160,10 +199,16 @@ pub(super) enum View {
 }
 
 /// Meetings is on, so the pane lists recordings and settings instead of the
-/// opt-in card (`MeetingSettings::available`; scenes leave `developer` off).
+/// setup screen (`MeetingSettings::available`; scenes leave `developer` off).
 pub(super) fn available(ui: &Ui) -> bool {
-    crate::labs::Feature::Meetings.managed().is_none()
+    !crate::policy::Policy::current().locks(crate::policy::Lock::Meetings)
         && (ui.settings.meetings.enabled || ui.platform.developer)
+}
+
+/// Whether the pane shows its setup screen, which names itself: no pane
+/// header sits above it. A managed Meetings shows its locked row instead.
+pub(super) fn setup_shown(ui: &Ui) -> bool {
+    !available(ui) && !crate::policy::Policy::current().locks(crate::policy::Lock::Meetings)
 }
 
 /// Whether something can write a meeting's notes when asked: OpenCode once
@@ -211,16 +256,16 @@ pub(super) struct MeetingsPane {
     copied: Option<(String, String)>,
     pub(super) start_pending: bool,
     pub(super) stop_pending: bool,
+    pub(in crate::rune_ui) radar_terms: radar_terms::RadarTermsDraft,
     /// Where Linux and Windows perform meeting requests.
     #[cfg(not(target_os = "macos"))]
     pub(super) local: super::meetings_host::LocalMeetings,
 }
 
-/// `42 min`, `1 h 05 min`, or `< 1 min`.
+/// `42 min` or `1 h 05 min`; anything under a minute reads `1 min`.
 pub(super) fn length(milliseconds: u64) -> String {
-    let minutes = milliseconds / 60_000;
+    let minutes = (milliseconds / 60_000).max(1);
     match minutes {
-        0 => tr("< 1 min").into(),
         1..=59 => tr_fill("{} min", &minutes.to_string()),
         _ => tr_named(
             "{hours} h {minutes} min",
@@ -235,15 +280,9 @@ pub(super) fn length(milliseconds: u64) -> String {
 /// Speaker turns as Markdown, delegating to the canonical meeting renderer.
 fn transcript_markdown(turns: &[Turn], imported: bool) -> String {
     crate::meeting::render_turns_markdown(
-        turns.iter().map(|turn| {
-            let source = if turn.mine {
-                crate::meeting::MeetingSource::Microphone
-            } else {
-                crate::meeting::MeetingSource::System
-            };
-            (source, turn.start_ms, turn.text.as_str())
-        }),
-        imported,
+        turns
+            .iter()
+            .map(|turn| (turn.label(imported), turn.start_ms, turn.text.as_str())),
     )
 }
 
@@ -262,7 +301,7 @@ impl MeetingsPane {
         let query = self.search.text.trim().to_lowercase();
         self.meetings
             .iter()
-            .filter(|meeting| query.is_empty() || meeting.searchable().contains(&query))
+            .filter(|meeting| meeting.matches_query(&query))
             .collect()
     }
 
@@ -377,9 +416,8 @@ fn copy(ui: &mut Ui, tx: &mut Tx, id: String, what: impl Into<String>, text: Str
     ui.meetings.copied = Some((id, what.into()));
 }
 
-/// The status tag; `Ready` only in the detail header, so the list stays
-/// quiet for finished meetings.
-/// The detail's status, while it is one worth a tag.
+/// The detail's status as a soft pill, while it is one worth showing; a
+/// finished meeting shows none.
 pub(super) fn status_tag(p: Paint, status: Status, stop_pending: bool) -> Option<El> {
     let (label, tone) = match status {
         Status::Recording if stop_pending => (tr("Transcribing"), Tone::Accent),
@@ -389,7 +427,7 @@ pub(super) fn status_tag(p: Paint, status: Status, stop_pending: bool) -> Option
         Status::Interrupted => (tr("Interrupted"), Tone::Neutral),
         Status::Failed => (tr("Failed"), Tone::Danger),
     };
-    Some(tone_tag(p, "status", label, tone))
+    Some(status_pill(p, "status", label, tone))
 }
 
 /// Escape in the Meetings pane: the selection's confirmation or selection
@@ -404,12 +442,12 @@ pub(super) fn cancel_edit(ui: &mut Ui) -> bool {
     renaming || deleting
 }
 
-/// The opt-in card while Meetings is off; otherwise the header's view
+/// The setup screen while Meetings is off; otherwise the header's view
 /// switch and Start/Stop, then the recordings or the settings.
 pub(super) fn pane(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> (Vec<El>, El) {
     if !available(ui) {
-        if crate::labs::Feature::Meetings.managed().is_none() {
-            return (Vec::new(), off_state(p));
+        if !crate::policy::Policy::current().locks(crate::policy::Lock::Meetings) {
+            return (Vec::new(), setup::setup(ui, p, layer));
         }
         let content = page("content").child(card(
             p,
@@ -524,7 +562,7 @@ fn recording_action(ui: &Ui, p: Paint) -> El {
         ),
     };
     // Importing is a second way in, never a competing main action.
-    if crate::labs::meeting_import() && active.is_none() && !pane.start_pending {
+    if ui.platform.caps.meeting_import && active.is_none() && !pane.start_pending {
         return row()
             .key("meeting-actions")
             .gap(8.0)
@@ -564,7 +602,7 @@ fn mute_control(p: Paint) -> Option<El> {
     })
 }
 
-/// The Labs › Import audio file dialog: one supported audio file.
+/// The Import audio file dialog: one supported audio file.
 fn choose_import(ui: &mut Ui) {
     if ui.meetings.import_chooser.is_some() {
         return;
@@ -624,6 +662,12 @@ fn row_meta(pane: &MeetingsPane, meeting: &Meeting, p: Paint) -> (String, Option
         Status::Complete => (None, None),
     };
     let mut parts: Vec<String> = state.map(String::from).into_iter().collect();
+    // A failed row says why in place of its app and length, on the same
+    // line, so every row stays two lines.
+    if let Some(reason) = failure_reason(meeting) {
+        parts.push(reason);
+        return (parts.join(" · "), ink);
+    }
     parts.extend(meeting.app.clone());
     if !meeting.status.is_active() {
         parts.push(length(meeting.duration_ms));
@@ -634,8 +678,13 @@ fn row_meta(pane: &MeetingsPane, meeting: &Meeting, p: Paint) -> (String, Option
 /// The title shown in the list and detail header: drops the trailing
 /// ` — <clock>` from Hex's default title (`"Zoom call — 14:05"` or
 /// `"Meeting — 09:58"`) when it repeats `meeting.clock`, since both the row
-/// and the detail meta already show the time.
+/// and the detail meta already show the time. Hex saves its default and
+/// untitled-event titles in English, so a bare `"Meeting"` is shown in the
+/// interface language.
 fn shown_title(meeting: &Meeting) -> &str {
+    if meeting.title == "Meeting" {
+        return tr("Meeting");
+    }
     let Some(prefix) = meeting
         .title
         .strip_suffix(meeting.clock.as_str())
@@ -643,30 +692,32 @@ fn shown_title(meeting: &Meeting) -> &str {
     else {
         return &meeting.title;
     };
-    let is_default = match meeting.app.as_deref() {
-        Some(app) => prefix
-            .strip_suffix(" call")
-            .is_some_and(|head| head.eq_ignore_ascii_case(app)),
-        None => prefix == "Meeting",
-    };
-    if is_default { prefix } else { &meeting.title }
+    match meeting.app.as_deref() {
+        Some(app) if is_default_call(prefix, app) => prefix,
+        None if prefix == "Meeting" => tr("Meeting"),
+        _ => &meeting.title,
+    }
 }
 
-/// One concise muted line under a failed meeting row's status, falling back
-/// to `"Couldn't record"` when no error text was stored.
+/// Whether `prefix` is Hex's default `"<app> call"` title for `app`.
+fn is_default_call(prefix: &str, app: &str) -> bool {
+    prefix
+        .strip_suffix(" call")
+        .is_some_and(|head| head.eq_ignore_ascii_case(app))
+}
+
+/// Why a failed meeting failed, in one concise line for its row's state
+/// line; none when no error text was stored.
 fn failure_reason(meeting: &Meeting) -> Option<String> {
     if meeting.status != Status::Failed {
         return None;
     }
-    let reason = meeting
+    meeting
         .error
         .as_deref()
         .and_then(|error| error.lines().map(str::trim).find(|line| !line.is_empty()))
-        .map(|line| line.strip_suffix('.').unwrap_or(line));
-    Some(match reason {
-        Some(line) if !line.is_empty() => line.to_owned(),
-        _ => tr("Couldn't record").to_owned(),
-    })
+        .map(|line| line.strip_suffix('.').unwrap_or(line).to_owned())
+        .filter(|line| !line.is_empty())
 }
 
 /// The icon before a row's title: the call service's when its app names
@@ -789,7 +840,6 @@ fn recordings(ui: &Ui, p: Paint, layer: &mut Vec<El>, action: El) -> (Vec<El>, E
                         title: shown_title(meeting).to_owned(),
                         meta,
                         meta_ink,
-                        note: failure_reason(meeting),
                         time: meeting.clock.clone(),
                         hover: completed
                             .then(|| copy_action(p, pane, meeting, "row"))
@@ -840,72 +890,15 @@ fn recordings(ui: &Ui, p: Paint, layer: &mut Vec<El>, action: El) -> (Vec<El>, E
     )
 }
 
-/// The pane while Meetings is off: what it does and its one
-/// action, Turn on Meetings.
-fn off_state(p: Paint) -> El {
-    col()
-        .key("meetings-off")
-        .grow(1.0)
-        .shrink()
-        .center()
-        .gap(6.0)
-        .pb(40.0)
-        .child(
-            rune::el()
-                .key("badge")
-                .size(40.0, 40.0)
-                .mb(6.0)
-                .radius(p.k.radius.lg)
-                .fill(p.k.c.layer_01)
-                .center()
-                .child(
-                    rune::icon(super::sidebar::Pane::Meetings.icon(), 20.0)
-                        .key("icon")
-                        .color(p.k.c.icon_faint),
-                )
-                .a11y_hidden(),
-        )
-        .child(
-            text(tr("Record your calls"))
-                .key("title")
-                .font(p.k.ty.ui_medium)
-                .color(p.text()),
-        )
-        .child(
-            text(tr("Local transcripts and notes for your calls."))
-                .key("hint")
-                .font(DESCRIPTION)
-                .color(p.muted())
-                .align(rune::Align::Center)
-                .wrap()
-                .w(300.0),
-        )
-        .child(row().key("cta").mt(12.0).child(button(
-            p,
-            "meetings-turn-on",
-            tr("Turn on Meetings"),
-            ButtonKind::Primary,
-            |ui: &mut Ui, _| {
-                ui.update(|settings| settings.meetings.enabled = true);
-            },
-        )))
-}
-
 /// The first-run pane, with Start recording as its one action
 /// and where meetings are kept.
 fn empty_state(ui: &Ui, p: Paint) -> El {
-    use crate::app_settings::MeetingRetention;
-    let kept = ui
-        .settings
-        .meetings
-        .retention
-        .unwrap_or(MeetingRetention::DEFAULT);
-    let where_kept = match kept {
-        MeetingRetention::Forever => tr("Meetings stay on this Mac.").to_owned(),
-        kept => tr_fill(
-            "Kept in Hex on this Mac for {}, then moved to the Trash. Exported Markdown stays.",
-            tr(kept.label()),
-        ),
+    use crate::app_settings::MeetingPolicy;
+    // Says what happens next, from the answer setup chose.
+    let hint = match ui.settings.meetings.default_policy {
+        MeetingPolicy::Ask => tr("Hex offers to record when a call starts."),
+        MeetingPolicy::AlwaysRecord => tr("Hex starts recording when a call starts."),
+        MeetingPolicy::NeverOffer => tr("Record a call to get its transcript and notes here."),
     };
     col()
         .key("meetings-empty")
@@ -936,7 +929,7 @@ fn empty_state(ui: &Ui, p: Paint) -> El {
                 .color(p.text()),
         )
         .child(
-            text(tr("Record a call to get its transcript and notes here."))
+            text(hint)
                 .key("hint")
                 .font(DESCRIPTION)
                 .color(p.muted())
@@ -951,15 +944,7 @@ fn empty_state(ui: &Ui, p: Paint) -> El {
             ButtonKind::Primary,
             |ui: &mut Ui, _| start(ui),
         )))
-        .child(
-            row()
-                .key("where-kept")
-                .mt(16.0)
-                .gap(6.0)
-                .center_y()
-                .child(rune::icon(&rune_theme_opencode::icons::LOCK, 12.0).color(p.k.c.icon_faint))
-                .child(text(where_kept).font(p.k.ty.small).color(p.faint())),
-        )
+        .child(setup::kept_note(ui, p).mt(METRICS.row_px))
 }
 
 /// The pane's notice while System Audio Recording is off, with
@@ -1007,68 +992,79 @@ fn system_audio_notice(p: Paint) -> El {
         ))
 }
 
-/// The detail's two copies, labelled, transcript first.
-fn copy_buttons(p: Paint, pane: &MeetingsPane, meeting: &Meeting) -> [El; 2] {
+/// What a detail copy puts on the clipboard: the agent prompt for
+/// `"prompt"`, otherwise the transcript as Markdown.
+fn copy_detail(ui: &mut Ui, tx: &mut Tx, id: &str, what: &'static str) {
+    let Some(meeting) = ui.meetings.meeting(id) else {
+        return;
+    };
+    let text = if what == "prompt" {
+        let recording = (meeting.status == Status::Recording)
+            .then(|| meeting.turns().last().map_or(0, |turn| turn.start_ms));
+        super::meeting_capsules::meeting_agent_prompt(&meeting.id, shown_title(meeting), recording)
+    } else {
+        transcript_markdown(meeting.turns(), meeting.imported)
+    };
+    copy(ui, tx, id.to_string(), what, text);
+}
+
+/// The detail's two copies as quiet actions, transcript first, each under
+/// its short `labels` entry, or as its icon alone without one. The tooltip
+/// gives the full name.
+fn copy_actions(
+    p: Paint,
+    pane: &MeetingsPane,
+    meeting: &Meeting,
+    labels: [Option<&'static str>; 2],
+) -> [El; 2] {
     let copied = |what: &str| {
         pane.copied
             .as_ref()
             .is_some_and(|(id, copied)| id == &meeting.id && copied == what)
     };
-    let labelled = |key: &'static str, what: &'static str, glyph, label: &'static str| {
-        let done = copied(what);
-        let id = meeting.id.clone();
-        Button::new(if done { tr("Copied") } else { label })
-            .variant(ButtonVariant::Neutral)
-            .control_size(ControlSize::Small)
-            .icon(if done { p.k.glyph.check_small } else { glyph })
-            .on_press_tx(move |ui: &mut Ui, tx: &mut Tx| {
-                let Some(meeting) = ui.meetings.meeting(&id) else {
-                    return;
-                };
-                let text = if what == "prompt" {
-                    let recording = (meeting.status == Status::Recording)
-                        .then(|| meeting.turns().last().map_or(0, |turn| turn.start_ms));
-                    super::meeting_capsules::meeting_agent_prompt(
-                        &meeting.id,
-                        shown_title(meeting),
-                        recording,
-                    )
-                } else {
-                    transcript_markdown(meeting.turns(), meeting.imported)
-                };
-                copy(ui, tx, id.clone(), what, text);
-            })
-            .build(p.k)
-            .key(key)
-    };
+    let quiet =
+        |key: &'static str, what: &'static str, glyph, label: Option<&'static str>, name| {
+            let done = copied(what);
+            let id = meeting.id.clone();
+            ld::quiet_action(
+                p,
+                key,
+                if done { p.k.glyph.check_small } else { glyph },
+                label.map(|label| if done { tr("Copied") } else { label }),
+                name,
+                None,
+                move |ui: &mut Ui, tx: &mut Tx| copy_detail(ui, tx, &id, what),
+            )
+        };
+    let [transcript, prompt] = labels;
     [
-        labelled(
+        quiet(
             "meeting-copy-transcript",
             "transcript",
             ld::COPY_ICON,
+            transcript,
             tr("Copy transcript"),
         ),
-        labelled(
+        quiet(
             "meeting-copy-prompt",
             "prompt",
-            &rune_theme_opencode::icons::OUTLINE_CONSOLE,
+            &super::icons::SPARKLES_OUTLINE,
+            prompt,
             tr("Copy agent prompt"),
         ),
     ]
 }
 
-/// Whether the pane offers selection for this meeting: the lab is on, and
-/// the meeting is a finished transcript with turns and no summary running.
+/// Whether the pane offers selection for this meeting: Meetings is available,
+/// and the meeting is a finished transcript with turns and no summary running.
 fn selectable(ui: &Ui, meeting: &Meeting) -> bool {
     available(ui)
-        && crate::labs::Feature::TranscriptEdits.on(&ui.settings)
-        && crate::labs::Feature::TranscriptEdits.managed().is_none()
         && meeting.status == Status::Complete
         && !meeting.notes_running
         && !meeting.turns().is_empty()
 }
 
-/// Drops a selection the pane no longer offers, before it is drawn: the lab
+/// Drops a selection the pane no longer offers, before it is drawn: Meetings
 /// went off, the selected meeting left Complete, or its notes started
 /// running. Returns whether anything was dropped.
 pub(super) fn settle_selection(ui: &mut Ui) -> bool {
@@ -1107,6 +1103,7 @@ mod tests {
     fn an_imported_meeting_labels_its_one_track_speaker() {
         let turn = |mine| Turn {
             mine,
+            name: None,
             start_ms: 1_000,
             text: "Hi.".into(),
             pause_before_ms: None,
@@ -1168,10 +1165,18 @@ mod tests {
         let mut custom = pane.meeting("preview-notes").unwrap().clone();
         custom.title = "Standup — 11:12".into();
         assert_eq!(shown_title(&custom), "Standup — 11:12");
+        crate::desktop::i18n::apply(Some("hu"));
+        assert_eq!(
+            shown_title(pane.meeting("preview-failed").unwrap()),
+            "Megbeszélés"
+        );
+        custom.title = "Meeting".into();
+        assert_eq!(shown_title(&custom), "Megbeszélés");
+        crate::desktop::i18n::apply(Some("en"));
     }
 
     #[test]
-    fn failed_rows_show_one_line_reason_or_fallback() {
+    fn failed_rows_show_one_line_reason() {
         let pane = MeetingsPane::fixture();
         assert_eq!(
             failure_reason(pane.meeting("preview-failed").unwrap()).as_deref(),
@@ -1179,7 +1184,7 @@ mod tests {
         );
         let mut bare = pane.meeting("preview-failed").unwrap().clone();
         bare.error = None;
-        assert_eq!(failure_reason(&bare).as_deref(), Some("Couldn't record"));
+        assert_eq!(failure_reason(&bare), None);
         assert_eq!(failure_reason(pane.meeting("preview-notes").unwrap()), None);
     }
 

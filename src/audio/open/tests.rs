@@ -165,6 +165,7 @@ fn a_meeting_keeps_the_bluetooth_default_a_call_uses() {
         avoid_bluetooth: true,
     };
     let request = |avoids_bluetooth| OpenRequest {
+        stereo_hfp: false,
         device_override: None,
         selected_device: None,
         fallback: SelectedFallback::Immediate,
@@ -174,6 +175,7 @@ fn a_meeting_keeps_the_bluetooth_default_a_call_uses() {
         renegotiate_rate: false,
         voice_processing: false,
         voice_processing_fallback: false,
+        allow_direct_airpods: false,
     };
     let target = |request: OpenRequest| {
         resolve_input(
@@ -651,5 +653,89 @@ fn cold_open_retries_the_selected_microphone_before_falling_back() {
     assert_eq!(
         open(SelectedFallback::Immediate, 1),
         (Ok("automatic"), 1, 0)
+    );
+}
+
+#[test]
+fn resolved_bluetooth_device_names_only_bluetooth_targets() {
+    use super::resolved_bluetooth_device;
+
+    let names = vec![
+        "Built-in Microphone".to_string(),
+        "USB Microphone".to_string(),
+        "Wireless Headset".to_string(),
+        "Virtual Cable".to_string(),
+    ];
+    let transports = [
+        Transport::BuiltIn,
+        Transport::Other,
+        Transport::Bluetooth,
+        Transport::Virtual,
+    ];
+    let avoid = Route {
+        lid_closed: false,
+        avoid_bluetooth: true,
+    };
+    let clamshell = Route {
+        lid_closed: true,
+        avoid_bluetooth: true,
+    };
+
+    // Bluetooth OS default passed over for Built-in or USB resolves to non-Bluetooth.
+    assert_eq!(
+        resolved_bluetooth_device(
+            None,
+            None,
+            &names,
+            Some(("Wireless Headset", Transport::Bluetooth)),
+            |i| transports[i],
+            avoid,
+        ),
+        None
+    );
+    // Explicitly selected Bluetooth microphone resolves to Bluetooth.
+    assert_eq!(
+        resolved_bluetooth_device(
+            None,
+            Some("Wireless Headset"),
+            &names,
+            Some(("Built-in Microphone", Transport::BuiltIn)),
+            |i| transports[i],
+            avoid,
+        ),
+        Some("Wireless Headset".into())
+    );
+    // Explicitly selected USB or Built-in microphone is never Bluetooth.
+    for non_bt in ["Built-in Microphone", "USB Microphone", "Virtual Cable"] {
+        assert_eq!(
+            resolved_bluetooth_device(
+                None,
+                Some(non_bt),
+                &names,
+                Some(("Wireless Headset", Transport::Bluetooth)),
+                |i| transports[i],
+                avoid,
+            ),
+            None,
+            "{non_bt}"
+        );
+    }
+    // Clamshell with only Built-in + Virtual + Bluetooth keeps Bluetooth.
+    let clamshell_only_bt = vec![
+        "Built-in Microphone".to_string(),
+        "Wireless Headset".to_string(),
+        "Virtual Cable".to_string(),
+    ];
+    let clamshell_transports = [Transport::BuiltIn, Transport::Bluetooth, Transport::Virtual];
+    assert_eq!(
+        resolved_bluetooth_device(
+            None,
+            None,
+            &clamshell_only_bt,
+            Some(("Wireless Headset", Transport::Bluetooth)),
+            |i| clamshell_transports[i],
+            clamshell,
+        ),
+        Some("Wireless Headset".into())
     );
 }

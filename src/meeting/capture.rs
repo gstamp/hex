@@ -16,6 +16,9 @@ use std::time::{Duration, Instant};
 
 use color_eyre::eyre::{Result, eyre};
 
+mod clock;
+
+use self::clock::CaptureClock;
 use super::warning::{SilenceAction, SilencePolicy, SilenceRecovery, TrackWarnings};
 use super::{AudioPacket, MeetingSource, SAMPLE_RATE};
 use crate::dictation::StreamingResampler;
@@ -44,6 +47,9 @@ pub(super) struct PacketSink {
     pub(super) source: MeetingSource,
     pub(super) sender: SyncSender<AudioPacket>,
     pub(super) drops: Arc<AtomicU64>,
+    /// Real stream packets delivered through this sink (excluding synthesized
+    /// silence), used to gate supervisor backoff resets on actual audio delivery.
+    pub(super) delivered: Arc<AtomicU64>,
     pub(super) clock: Instant,
     /// The system track's digital silence, shared with its supervisor and
     /// every stream it reopens; `None` for the microphone. `send` is also
@@ -53,6 +59,10 @@ pub(super) struct PacketSink {
 }
 
 impl PacketSink {
+    pub(super) fn delivered_packets(&self) -> u64 {
+        self.delivered.load(Ordering::Relaxed)
+    }
+
     pub(super) fn send(&self, sample_rate: u32, samples: Vec<f32>, pts_us: Option<i64>) {
         self.send_samples(sample_rate, samples, pts_us, microphone_muted());
     }
@@ -75,18 +85,59 @@ impl PacketSink {
         self.deliver(sample_rate, samples, pts_us, muted, true);
     }
 
+    /// [`Self::send`] for a chunk the input stream timed: placed on the
+    /// shared clock by when it was captured, so chunks that queued while the
+    /// source's loop was busy are not mistaken for an outage.
+    fn send_captured(
+        &self,
+        sample_rate: u32,
+        samples: Vec<f32>,
+        captured: crate::audio::CaptureInstant,
+        clock: &mut CaptureClock,
+    ) {
+        let arrival_us = clock.arrival_us(captured, self.elapsed_us());
+        self.deliver_at(
+            sample_rate,
+            samples,
+            None,
+            microphone_muted(),
+            true,
+            arrival_us,
+        );
+    }
+
+    fn elapsed_us(&self) -> u64 {
+        self.clock.elapsed().as_micros() as u64
+    }
+
     /// Delivers one packet. `observe` says whether it is evidence about the
     /// stream for the system track's digital-silence watch.
     fn deliver(
+        &self,
+        sample_rate: u32,
+        samples: Vec<f32>,
+        pts_us: Option<i64>,
+        muted: bool,
+        observe: bool,
+    ) {
+        let arrival_us = self.elapsed_us();
+        self.deliver_at(sample_rate, samples, pts_us, muted, observe, arrival_us);
+    }
+
+    fn deliver_at(
         &self,
         sample_rate: u32,
         mut samples: Vec<f32>,
         pts_us: Option<i64>,
         muted: bool,
         observe: bool,
+        arrival_us: u64,
     ) {
         if samples.is_empty() {
             return;
+        }
+        if observe {
+            self.delivered.fetch_add(1, Ordering::Relaxed);
         }
         if observe && let Some(silence) = &self.system_silence {
             silence
@@ -105,7 +156,7 @@ impl PacketSink {
         let packet = AudioPacket {
             source: self.source,
             pts_us,
-            arrival_us: self.clock.elapsed().as_micros() as u64,
+            arrival_us,
             position: 0,
             sample_rate,
             samples,
@@ -185,12 +236,71 @@ fn level_slot(source: MeetingSource) -> usize {
     }
 }
 
+/// When each source's newest buffer at or above [`SOUND_FLOOR`] arrived, on
+/// the same clock as [`LEVEL_AT_MS`]; 0 since the recording started without
+/// one. A muted microphone carries zeros, so it stops counting.
+static SOUND_AT_MS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// -60 dBFS, the meeting silence gate's floor: quieter buffers are no sound.
+const SOUND_FLOOR: f32 = 0.001;
+
 fn record_level(source: MeetingSource, samples: &[f32]) {
     let slot = level_slot(source);
     let rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt();
     LEVELS[slot].store(rms.to_bits(), Ordering::Relaxed);
     let now = level_epoch().elapsed().as_millis() as u64;
     LEVEL_AT_MS[slot].store(now.max(1), Ordering::Relaxed);
+    if rms >= SOUND_FLOOR {
+        SOUND_AT_MS[slot].store(now.max(1), Ordering::Relaxed);
+    }
+}
+
+/// Forgets the last recording's levels and their times, as a new recording
+/// starts, so a source with no buffer yet reads as never heard rather than
+/// stalled since the previous recording.
+pub(super) fn reset_track_activity() {
+    for slot in 0..2 {
+        LEVELS[slot].store(0, Ordering::Relaxed);
+        LEVEL_AT_MS[slot].store(0, Ordering::Relaxed);
+        SOUND_AT_MS[slot].store(0, Ordering::Relaxed);
+    }
+}
+
+/// One source's level as the local API reports it (Labs › Meeting status in
+/// the API).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrackActivity {
+    /// The newest buffer's RMS, 0 to 1; 0 while stale.
+    pub rms: f32,
+    /// How long ago the newest buffer arrived; `None` before the first.
+    pub level_age_ms: Option<u64>,
+    /// How long ago a buffer last carried sound; `None` before the first.
+    pub sound_age_ms: Option<u64>,
+    /// The source delivered nothing for longer than the pill waits.
+    pub stale: bool,
+}
+
+/// Microphone and system activity, in that order.
+pub fn track_activity() -> [TrackActivity; 2] {
+    let now = level_epoch().elapsed().as_millis() as u64;
+    std::array::from_fn(|slot| {
+        activity_at(
+            now,
+            LEVEL_AT_MS[slot].load(Ordering::Relaxed),
+            f32::from_bits(LEVELS[slot].load(Ordering::Relaxed)),
+            SOUND_AT_MS[slot].load(Ordering::Relaxed),
+        )
+    })
+}
+
+fn activity_at(now: u64, level_at: u64, level: f32, sound_at: u64) -> TrackActivity {
+    let age = |at: u64| (at != 0).then(|| now.saturating_sub(at));
+    let rms = fresh_level(now, level_at, level);
+    TrackActivity {
+        rms,
+        level_age_ms: age(level_at),
+        sound_age_ms: age(sound_at),
+        stale: level_at == 0 || now.saturating_sub(level_at) > LEVEL_STALE.as_millis() as u64,
+    }
 }
 
 /// Latest microphone and system RMS, in that order, in the same units Dot scope takes.
@@ -214,10 +324,55 @@ fn fresh_level(now: u64, at: u64, level: f32) -> f32 {
 }
 
 #[test]
+fn a_new_recording_starts_with_no_level_or_sound_times() {
+    record_level(MeetingSource::Microphone, &[0.5; 160]);
+    record_level(MeetingSource::System, &[0.5; 160]);
+    reset_track_activity();
+    for activity in track_activity() {
+        assert_eq!((activity.level_age_ms, activity.sound_age_ms), (None, None));
+        assert!(activity.stale);
+        assert_eq!(activity.rms, 0.0);
+    }
+}
+
+#[test]
+fn activity_tells_fresh_sound_from_quiet_and_a_stalled_source() {
+    let speaking = activity_at(1_000, 990, 0.05, 990);
+    assert_eq!(speaking.rms, 0.05);
+    assert_eq!(
+        (speaking.level_age_ms, speaking.sound_age_ms),
+        (Some(10), Some(10))
+    );
+    assert!(!speaking.stale);
+    // A quiet room still delivers: fresh, near-silent, and sound a while ago.
+    let quiet = activity_at(60_000, 59_990, 0.0, 1_000);
+    assert!(!quiet.stale);
+    assert_eq!(quiet.sound_age_ms, Some(59_000));
+    // A source that stopped delivering reads as stale silence.
+    let stalled = activity_at(60_000, 50_000, 0.3, 50_000);
+    assert!(stalled.stale);
+    assert_eq!(stalled.rms, 0.0);
+    let never = activity_at(500, 0, 0.0, 0);
+    assert!(never.stale);
+    assert_eq!((never.level_age_ms, never.sound_age_ms), (None, None));
+}
+
+#[test]
 fn a_missing_or_stale_track_reads_as_silence() {
     assert_eq!(fresh_level(500, 0, 0.8), 0.0);
     assert_eq!(fresh_level(500, 199, 0.8), 0.0);
     assert_eq!(fresh_level(500, 200, 0.8), 0.8);
+}
+
+/// Result of an in-place digital-silence verification/refresh attempt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(super) enum RefreshOutcome {
+    /// The backend opened a replacement tap and swapped it in place.
+    Refreshed,
+    /// The backend verified output is idle or inside cooldown and kept the
+    /// current tap without churning it.
+    Deferred,
 }
 
 /// An open source that the supervisor polls until it fails.
@@ -228,7 +383,10 @@ pub(super) trait LiveSource {
     /// its replacement before dropping the old capture, so a false positive on
     /// a quiet stretch loses no audio. `None` means the backend does not
     /// refresh in place and the supervisor drops and reopens it immediately.
-    fn refresh_in_place(&mut self, _sink: &PacketSink) -> Option<std::result::Result<(), String>> {
+    fn refresh_in_place(
+        &mut self,
+        _sink: &PacketSink,
+    ) -> Option<std::result::Result<RefreshOutcome, String>> {
         None
     }
     fn describe(&self) -> &'static str;
@@ -272,9 +430,18 @@ impl SourceSupervisor {
         // starts unarmed after a digital-silence restart.
         sink.system_silence = Some(Arc::new(Mutex::new(SystemSilence::default())));
         let source_sink = sink.clone();
-        Self::spawn(sink, move || {
-            super::os::open_system_audio(&source_sink, application.as_deref())
-        })
+        #[cfg(target_os = "macos")]
+        {
+            let _ = application;
+            let mut opener = super::os::SystemAudioOpener::new(source_sink);
+            Self::spawn(sink, move || opener.open())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Self::spawn(sink, move || {
+                super::os::open_system_audio(&source_sink, application.as_deref())
+            })
+        }
     }
 
     fn spawn(
@@ -336,6 +503,7 @@ fn supervise(
                 // ended the last one.
                 reset_system_silence(sink);
                 let started = Instant::now();
+                let delivered_before = sink.delivered_packets();
                 let reason = loop {
                     if stop.load(Ordering::Relaxed) {
                         break StopReason::Shutdown;
@@ -345,7 +513,7 @@ fn supervise(
                     }
                     if let Some(error) = system_silence_stalled(sink) {
                         match live.refresh_in_place(sink) {
-                            Some(Ok(())) => {
+                            Some(Ok(RefreshOutcome::Refreshed)) => {
                                 reset_system_silence(sink);
                                 tracing::info!(
                                     ?source,
@@ -353,6 +521,10 @@ fn supervise(
                                     %error,
                                     "meeting capture source refreshed in place after digital silence"
                                 );
+                                continue;
+                            }
+                            Some(Ok(RefreshOutcome::Deferred)) => {
+                                defer_system_silence(sink);
                                 continue;
                             }
                             Some(Err(refresh_error)) => {
@@ -363,6 +535,7 @@ fn supervise(
                     }
                 };
                 drop(live);
+                let delivered_any = sink.delivered_packets() > delivered_before;
                 match reason {
                     StopReason::Shutdown => return,
                     StopReason::SilenceStalled(error) => {
@@ -379,7 +552,7 @@ fn supervise(
                             );
                             continue;
                         }
-                        delay = retry_delay(delay, started.elapsed());
+                        delay = retry_delay(delay, started.elapsed(), delivered_any);
                         tracing::warn!(
                             ?source,
                             %error,
@@ -388,7 +561,7 @@ fn supervise(
                     }
                     StopReason::Failed(error) => {
                         interrupted = true;
-                        delay = retry_delay(delay, started.elapsed());
+                        delay = retry_delay(delay, started.elapsed(), delivered_any);
                         tracing::warn!(
                             ?source,
                             %error,
@@ -454,7 +627,7 @@ impl Restart {
         let ran = self.started.take().map_or(Duration::ZERO, |started| {
             now.saturating_duration_since(started)
         });
-        self.wait = retry_delay(self.wait, ran);
+        self.wait = retry_delay(self.wait, ran, true);
         self.due = Some(now + self.wait);
         self.wait = self.wait.saturating_mul(2).min(RETRY_MAX);
     }
@@ -471,11 +644,12 @@ impl Restart {
 }
 
 /// The wait before reopening a source that ran for `ran` before it failed:
-/// the initial delay once it genuinely started, else the delay it already
-/// reached, so a source that dies right after every open keeps backing off
-/// instead of spawning and logging twice a second forever.
-pub(super) fn retry_delay(delay: Duration, ran: Duration) -> Duration {
-    if ran >= STARTED_AFTER {
+/// resets to the initial delay only when it actually delivered audio packets
+/// (`delivered_any`) and ran for at least `STARTED_AFTER`. A source that
+/// stalls after `STALL_TIMEOUT` (3 s >= 1 s) with zero delivered packets keeps
+/// backing off instead of looping every 3.65 s forever.
+pub(super) fn retry_delay(delay: Duration, ran: Duration, delivered_any: bool) -> Duration {
+    if delivered_any && ran >= STARTED_AFTER {
         RETRY_INITIAL
     } else {
         delay
@@ -530,6 +704,13 @@ impl SystemSilence {
     pub(super) fn reset(&mut self) {
         *self = Self::default();
     }
+
+    /// Clears the consecutive-zero counter while keeping the watch armed, used
+    /// when `SilentVerify` confirms output is idle or inside cooldown so the
+    /// supervisor waits another full `SYSTEM_SILENCE_TIMEOUT` before checking again.
+    pub(super) fn clear_zeros(&mut self) {
+        self.zeros = 0;
+    }
 }
 
 /// Ends a system source that carried sound and then went digitally silent:
@@ -553,37 +734,23 @@ fn reset_system_silence(sink: &PacketSink) {
     }
 }
 
-/// 16 kHz samples each output's audio is held back before mixing, so two
-/// outputs playing at once line up instead of following each other. Linux and
-/// Windows mix their outputs; macOS hears one tap and compiles this only for
-/// the mixer's test.
-#[cfg(any(not(target_os = "macos"), test))]
-pub(super) const MIX_HOLD: usize = SAMPLE_RATE as usize / 20;
-
-/// Mixes each output's pending audio up to the latest output's position less
-/// `hold`, leaving the rest for the next call. An output that delivered
-/// nothing (nothing plays on it) adds nothing. Linux and Windows mix their
-/// outputs; macOS hears one tap and compiles this only for the mixer's test.
-#[cfg(any(not(target_os = "macos"), test))]
-pub(super) fn mix(pending: &mut [&mut Vec<f32>], hold: usize) -> Vec<f32> {
-    let length = pending
-        .iter()
-        .map(|samples| samples.len())
-        .max()
-        .unwrap_or(0)
-        .saturating_sub(hold);
-    let mut mixed = vec![0.0f32; length];
-    for samples in pending.iter_mut() {
-        let take = samples.len().min(length);
-        for (out, sample) in mixed.iter_mut().zip(samples.drain(..take)) {
-            *out += sample;
-        }
+/// Defers the next digital-silence check by another `SYSTEM_SILENCE_TIMEOUT`
+/// without disarming the watch.
+fn defer_system_silence(sink: &PacketSink) {
+    if let Some(silence) = &sink.system_silence {
+        silence
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear_zeros();
     }
-    for sample in &mut mixed {
-        *sample = sample.clamp(-1.0, 1.0);
-    }
-    mixed
 }
+
+#[cfg(any(not(target_os = "macos"), test))]
+mod mixer;
+#[cfg(not(target_os = "macos"))]
+pub(super) use mixer::Mixer;
+#[cfg(any(target_os = "windows", test))]
+pub(super) use mixer::{MIX_HOLD, mix};
 
 /// Converts any device rate to the 16 kHz meeting tracks so a reopened
 /// device with a different rate never changes a track's format.
@@ -798,6 +965,8 @@ fn recording_processes(uid: Option<&str>) -> Option<Vec<i32>> {
 struct MicrophoneSource {
     input: crate::audio::AudioInput,
     resample: To16k,
+    /// The current input's capture times on the meeting clock.
+    capture_clock: CaptureClock,
     last_audio: Instant,
     /// The per-chunk digital silence decision, sharing this recording's
     /// reopen budget and retry count with every reopened stream.
@@ -906,6 +1075,7 @@ impl MicrophoneSource {
             silence: SilencePolicy::new(resample.rate, silence_recovery, warning),
             warnings,
             resample,
+            capture_clock: CaptureClock::default(),
             last_audio: Instant::now(),
             selected,
             selection_revision,
@@ -1043,6 +1213,8 @@ impl MicrophoneSource {
         self.silence.forget_release();
         self.silence.clear_renegotiation();
         self.input = input;
+        // The new input's timestamps share nothing with the old one's.
+        self.capture_clock = CaptureClock::default();
         self.last_audio = Instant::now();
     }
 }
@@ -1051,14 +1223,22 @@ impl LiveSource for MicrophoneSource {
     fn poll(&mut self, sink: &PacketSink) -> std::result::Result<(), String> {
         self.follow_route();
         match self.input.recv_timeout(POLL_INTERVAL) {
-            crate::audio::AudioInputEvent::Chunk { samples, .. } => {
+            crate::audio::AudioInputEvent::Chunk {
+                samples,
+                captured_through,
+            } => {
                 self.last_audio = Instant::now();
                 let action = self.silence.observe(
                     &samples,
                     self.call_app_holds_device(),
                     crate::transcription::engine::dictation_busy,
                 );
-                sink.send(SAMPLE_RATE, self.resample.push(&samples), None);
+                sink.send_captured(
+                    SAMPLE_RATE,
+                    self.resample.push(&samples),
+                    captured_through,
+                    &mut self.capture_clock,
+                );
                 match action {
                     SilenceAction::Reopen => {
                         self.silence.request_renegotiation();
@@ -1217,20 +1397,26 @@ mod tests {
     #[test]
     fn a_source_that_dies_right_after_each_open_keeps_backing_off() {
         let instantly = Duration::from_millis(20);
-        // A source that really started reopens at the initial delay.
-        assert_eq!(retry_delay(RETRY_MAX, STARTED_AFTER), RETRY_INITIAL);
+        // A source that really started AND delivered audio reopens at the initial delay.
+        assert_eq!(retry_delay(RETRY_MAX, STARTED_AFTER, true), RETRY_INITIAL);
+        // One that ran past STARTED_AFTER (e.g. 3 s STALL_TIMEOUT) without
+        // delivering any audio packet must NOT reset backoff.
+        assert_eq!(retry_delay(RETRY_MAX, STALL_TIMEOUT, false), RETRY_MAX);
         // One that failed instantly keeps the delay it already reached.
-        assert_eq!(retry_delay(RETRY_MAX, instantly), RETRY_MAX);
-        // So each instant failure waits longer, instead of spawning forever
-        // twice a second.
+        assert_eq!(retry_delay(RETRY_MAX, instantly, true), RETRY_MAX);
+        // So repeated zero-packet stalls back off exponentially instead of
+        // looping every 3.65 s forever.
         let mut delay = RETRY_INITIAL;
         let mut waits = Vec::new();
-        for _ in 0..4 {
-            delay = retry_delay(delay, instantly);
+        for _ in 0..5 {
+            delay = retry_delay(delay, STALL_TIMEOUT, false);
             waits.push(delay);
             delay = delay.saturating_mul(2).min(RETRY_MAX);
         }
-        assert_eq!(waits, [500, 1000, 2000, 4000].map(Duration::from_millis));
+        assert_eq!(
+            waits,
+            [500, 1000, 2000, 4000, 5000].map(Duration::from_millis)
+        );
     }
 
     #[test]
@@ -1299,8 +1485,8 @@ mod tests {
         let mut speakers = vec![0.5; 8];
         let mut headset = vec![0.75; 6];
         let mixed = mix(&mut [&mut speakers, &mut headset], 2);
-        assert_eq!(mixed, vec![1.0; 6]);
-        assert_eq!((speakers.len(), headset.len()), (2, 0));
+        assert_eq!(mixed, vec![1.0; 4]);
+        assert_eq!((speakers.len(), headset.len()), (4, 2));
 
         // Nothing plays: nothing is sent.
         let mut idle = Vec::new();
@@ -1381,6 +1567,7 @@ mod tests {
             source,
             sender: sender.clone(),
             drops: Arc::new(AtomicU64::new(0)),
+            delivered: Arc::new(AtomicU64::new(0)),
             clock: Instant::now(),
             system_silence: None,
         };
@@ -1468,6 +1655,7 @@ mod tests {
             source,
             sender: sender.clone(),
             drops: Arc::new(AtomicU64::new(0)),
+            delivered: Arc::new(AtomicU64::new(0)),
             clock: Instant::now(),
             system_silence,
         };
@@ -1504,6 +1692,7 @@ mod tests {
             source: MeetingSource::System,
             sender,
             drops: Arc::new(AtomicU64::new(0)),
+            delivered: Arc::new(AtomicU64::new(0)),
             clock: Instant::now(),
             system_silence: Some(watch),
         };
@@ -1533,6 +1722,7 @@ mod tests {
             source: MeetingSource::System,
             sender,
             drops: Arc::new(AtomicU64::new(0)),
+            delivered: Arc::new(AtomicU64::new(0)),
             clock: Instant::now(),
             system_silence: Some(Arc::new(Mutex::new(SystemSilence::default()))),
         };
@@ -1566,9 +1756,9 @@ mod tests {
             fn refresh_in_place(
                 &mut self,
                 _sink: &PacketSink,
-            ) -> Option<std::result::Result<(), String>> {
+            ) -> Option<std::result::Result<RefreshOutcome, String>> {
                 self.refreshes.fetch_add(1, Ordering::Relaxed);
-                Some(Ok(()))
+                Some(Ok(RefreshOutcome::Refreshed))
             }
             fn describe(&self) -> &'static str {
                 "mock-refresh"
@@ -1604,6 +1794,7 @@ mod tests {
             source: MeetingSource::System,
             sender,
             drops: Arc::new(AtomicU64::new(0)),
+            delivered: Arc::new(AtomicU64::new(0)),
             clock: Instant::now(),
             system_silence: Some(Arc::new(Mutex::new(SystemSilence::default()))),
         };
@@ -1653,6 +1844,7 @@ mod tests {
             source: MeetingSource::System,
             sender,
             drops: Arc::new(AtomicU64::new(0)),
+            delivered: Arc::new(AtomicU64::new(0)),
             clock: Instant::now(),
             system_silence: Some(Arc::new(Mutex::new(SystemSilence::default()))),
         };
@@ -1678,7 +1870,7 @@ mod tests {
             fn refresh_in_place(
                 &mut self,
                 _sink: &PacketSink,
-            ) -> Option<std::result::Result<(), String>> {
+            ) -> Option<std::result::Result<RefreshOutcome, String>> {
                 Some(Err("tap create failed".into()))
             }
             fn describe(&self) -> &'static str {
@@ -1694,5 +1886,72 @@ mod tests {
             }))
         });
         assert_eq!(opens.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn a_deferred_silence_refresh_keeps_the_source_open_and_stays_armed() {
+        let (sender, _receiver) = std::sync::mpsc::sync_channel(16);
+        let sink = PacketSink {
+            source: MeetingSource::System,
+            sender,
+            drops: Arc::new(AtomicU64::new(0)),
+            delivered: Arc::new(AtomicU64::new(0)),
+            clock: Instant::now(),
+            system_silence: Some(Arc::new(Mutex::new(SystemSilence::default()))),
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let checks = Arc::new(AtomicU64::new(0));
+        let checks_seen = checks.clone();
+        let opens = Arc::new(AtomicU64::new(0));
+        let opens_seen = opens.clone();
+
+        struct IdleDeferSource {
+            step: u32,
+            checks: Arc<AtomicU64>,
+            stop: Arc<AtomicBool>,
+        }
+        impl LiveSource for IdleDeferSource {
+            fn poll(&mut self, sink: &PacketSink) -> std::result::Result<(), String> {
+                self.step += 1;
+                match self.step {
+                    1 => {
+                        sink.send_samples(1_000, vec![0.25], None, false);
+                        sink.send_samples(1_000, vec![0.0; 15_000], None, false);
+                    }
+                    // 1 s of zeros after deferring must NOT re-trigger immediately.
+                    2 => sink.send_samples(1_000, vec![0.0; 1_000], None, false),
+                    // Another 14 s of zeros completes a fresh 15 s window and re-checks.
+                    3 => sink.send_samples(1_000, vec![0.0; 14_000], None, false),
+                    _ => self.stop.store(true, Ordering::Relaxed),
+                }
+                Ok(())
+            }
+            fn refresh_in_place(
+                &mut self,
+                _sink: &PacketSink,
+            ) -> Option<std::result::Result<RefreshOutcome, String>> {
+                self.checks.fetch_add(1, Ordering::Relaxed);
+                Some(Ok(RefreshOutcome::Deferred))
+            }
+            fn describe(&self) -> &'static str {
+                "mock-defer"
+            }
+        }
+
+        supervise(&sink, &stop, &mut || {
+            opens_seen.fetch_add(1, Ordering::Relaxed);
+            Ok(Box::new(IdleDeferSource {
+                step: 0,
+                checks: checks_seen.clone(),
+                stop: stop_flag.clone(),
+            }))
+        });
+        assert_eq!(opens.load(Ordering::Relaxed), 1, "never reopened");
+        assert_eq!(
+            checks.load(Ordering::Relaxed),
+            2,
+            "deferred once per full 15 s silence window while staying armed"
+        );
     }
 }

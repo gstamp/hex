@@ -7,6 +7,7 @@
 //! loop never blocks on audio plumbing; failures are logged and dictation
 //! proceeds unaffected.
 
+use std::cell::Cell;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -25,15 +26,21 @@ use windows::Win32::System::Com::{
 };
 use windows::core::Interface;
 
-/// Block this worker thread until a WinRT async operation completes.
-/// windows-future keeps its blocking `join` behind a private trait, so we
-/// poll the inherent status accessor instead; these are one-shot calls on a
-/// dedicated thread, never the dictation loop.
+/// Block this worker thread until a WinRT async operation completes via its
+/// completion callback, avoiding Windows' 15.6 ms timer quantization from
+/// short `thread::sleep` polling loops.
 fn wait<T: windows::core::RuntimeType>(
     operation: windows_future::IAsyncOperation<T>,
 ) -> windows::core::Result<T> {
-    while operation.Status()? == windows_future::AsyncStatus::Started {
-        std::thread::sleep(std::time::Duration::from_millis(2));
+    if operation.Status()? == windows_future::AsyncStatus::Started {
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
+        operation.SetCompleted(&windows_future::AsyncOperationCompletedHandler::new(
+            move |_, _| {
+                let _ = tx.try_send(());
+                Ok(())
+            },
+        ))?;
+        let _ = rx.recv();
     }
     operation.GetResults()
 }
@@ -268,7 +275,7 @@ fn duck_other_sessions() -> Option<Suppressed> {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
         match other_sessions() {
-            Ok(sessions) => Some(Sessions(sessions)),
+            Ok(sessions) => Some(Sessions::new(sessions)),
             Err(error) => {
                 tracing::warn!(%error, "could not lower other audio sessions");
                 None
@@ -278,26 +285,68 @@ fn duck_other_sessions() -> Option<Suppressed> {
     .map(Suppressed::Ducked)
 }
 
-/// Other apps' session volumes, lowered and restored together.
-struct Sessions(Vec<ISimpleAudioVolume>);
+/// Other apps' session volumes, lowered and restored together. A session
+/// that stops answering (its app or tab closed mid-dictation) is dropped
+/// on its own, keeping its last known volume, so the rest still restore.
+struct Sessions(Vec<Session>);
+
+struct Session {
+    volume: ISimpleAudioVolume,
+    last: Cell<f32>,
+    gone: Cell<bool>,
+}
+
+impl Sessions {
+    fn new(volumes: Vec<ISimpleAudioVolume>) -> Self {
+        Self(
+            volumes
+                .into_iter()
+                .filter_map(|volume| {
+                    let last = unsafe { volume.GetMasterVolume() }.ok()?;
+                    Some(Session {
+                        volume,
+                        last: Cell::new(last),
+                        gone: Cell::new(false),
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    fn all_gone(&self) -> bool {
+        self.0.iter().all(|session| session.gone.get())
+    }
+}
 
 impl output_ducking::Volume for Sessions {
     fn read(&self) -> Option<Vec<f32>> {
-        self.0
+        let values = self
+            .0
             .iter()
-            .map(|volume| unsafe { volume.GetMasterVolume() }.ok())
-            .collect()
+            .map(|session| {
+                if !session.gone.get() {
+                    match unsafe { session.volume.GetMasterVolume() } {
+                        Ok(value) => session.last.set(value),
+                        Err(_) => session.gone.set(true),
+                    }
+                }
+                session.last.get()
+            })
+            .collect();
+        (!self.all_gone()).then_some(values)
     }
 
     fn write(&mut self, values: &[f32]) -> bool {
-        self.0
-            .iter()
-            .zip(values)
-            .fold(true, |written, (volume, &value)| {
-                written
-                    & unsafe { volume.SetMasterVolume(value.clamp(0.0, 1.0), std::ptr::null()) }
-                        .is_ok()
-            })
+        for (session, &value) in self.0.iter().zip(values) {
+            if session.gone.get() {
+                continue;
+            }
+            let value = value.clamp(0.0, 1.0);
+            if unsafe { session.volume.SetMasterVolume(value, std::ptr::null()) }.is_err() {
+                session.gone.set(true);
+            }
+        }
+        !self.all_gone()
     }
 }
 
@@ -366,6 +415,13 @@ mod tests {
         let (ack, done) = mpsc::sync_channel(1);
         requests.send(SessionRequest::Barrier(ack)).unwrap();
         done.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn winrt_wait_completes_via_callback() {
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let op = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().unwrap();
+        let _manager = wait(op).unwrap();
     }
 
     #[test]

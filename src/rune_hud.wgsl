@@ -34,6 +34,26 @@ fn rounded_box(point: vec2f, half_size: vec2f, radius: f32) -> f32 {
     return length(max(q, vec2f(0.0))) + min(max(q.x, q.y), 0.0) - radius;
 }
 
+fn rounded_box_normal(point: vec2f, half_size: vec2f, radius: f32) -> vec2f {
+    let eps = 0.25;
+    let dx = rounded_box(point + vec2f(eps, 0.0), half_size, radius)
+        - rounded_box(point - vec2f(eps, 0.0), half_size, radius);
+    let dy = rounded_box(point + vec2f(0.0, eps), half_size, radius)
+        - rounded_box(point - vec2f(0.0, eps), half_size, radius);
+    let g = vec2f(dx, dy);
+    let len = length(g);
+    if (len < 1e-5) {
+        return vec2f(0.0, -1.0);
+    }
+    return g / len;
+}
+
+// A shadow's falloff, 1 inside to 0 far out, over `width` pt. `tanh` of a
+// large argument overflows `exp` on Metal, so the argument is clamped.
+fn falloff(distance: f32, width: f32) -> f32 {
+    return 0.5 - 0.5 * tanh(clamp(distance / width, -8.0, 8.0));
+}
+
 fn coverage(distance: f32, softness: f32) -> f32 {
     return sstep(softness, -softness, distance);
 }
@@ -105,6 +125,12 @@ struct DotUniforms {
     // the plate's middle the dots' middle sits, pt: a field held by one end
     // keeps its dots where they are while the plate widens between columns.
     ears: vec4f,
+    // The Liquid Glass capsule's rim, top glint, a spare, and shadow, 0–1
+    // (Labs › Liquid Glass HUD).
+    glass: vec4f,
+    // Hover Lock -> Submit's widened pill: the dots' own plate middle from the
+    // pill's (pt) and its half width; zero when not widened.
+    wing: vec4f,
 }
 
 // The island grown out of the notch: a box hanging from the screen's top
@@ -276,17 +302,57 @@ fn dot_scope_fragment(in: Varyings) -> @location(0) vec4f {
         }
     }
 
-    let shape = coverage(distance, aa) * island_shape;
+    let glass_hud = !in_island && u.field.w > 0.5;
+    // Glass meets what is behind it a device pixel sharp; stock keeps its
+    // own softer edge.
+    let edge_aa = select(aa, pixel * 0.5 + softness * 0.72, glass_hud);
+    let shape = coverage(distance, edge_aa) * island_shape;
     if (!dots_only) {
-        let shadow_distance = rounded_box(point - vec2f(0.0, 3.0), half_size, radius);
-        composite(&result, u.shadow.rgb, u.shadow.a * (0.5 - 0.5 * tanh(shadow_distance / 6.5)));
-        composite(&result, u.plate.rgb, u.plate.a * shape);
-        composite(&result, u.rim.rgb, u.rim.a * coverage(abs(distance) - 0.3, aa));
+        if (!glass_hud) {
+            let shadow_distance = rounded_box(point - vec2f(0.0, 3.0), half_size, radius);
+            composite(&result, u.shadow.rgb, u.shadow.a * (0.5 - 0.5 * tanh(shadow_distance / 6.5)));
+            composite(&result, u.plate.rgb, u.plate.a * shape);
+            composite(&result, u.rim.rgb, u.rim.a * coverage(abs(distance) - 0.3, aa));
+        } else {
+            // Liquid Glass capsule (Labs › Liquid Glass HUD): the floating
+            // surfaces' razor hairline shell (`rune_ui::glass`), drawn here
+            // so the capsule scales, fades, and widens in the same frame as
+            // the dots. The smoked body is one colour from edge to edge and
+            // only its edge is lit. Nothing reaches past the contact shadow:
+            // no sheen, no fog.
+            let rim_k = 2.0 * clamp(u.glass.x, 0.0, 1.0);
+            let glint_k = 2.0 * clamp(u.glass.y, 0.0, 1.0);
+            let shadow_k = 2.0 * clamp(u.glass.w, 0.0, 1.0);
+            let n = rounded_box_normal(point, half_size, radius);
+            let top = clamp(-n.y, 0.0, 1.0);
+            let bottom = clamp(n.y, 0.0, 1.0);
+
+            // A tight contact shadow over a short ambient one.
+            let contact_d = rounded_box(point - vec2f(0.0, 0.9), half_size, radius);
+            let ambient_d = rounded_box(point - vec2f(0.0, 2.4), half_size, radius);
+            let thrown = 0.34 * falloff(contact_d, 1.3) + 0.10 * falloff(ambient_d, 3.6);
+            composite(&result, u.shadow.rgb, shadow_k * thrown * (1.0 - shape));
+
+            composite(&result, u.plate.rgb, u.plate.a * shape);
+
+            // A dark half-point hairline outside seals the edge on a white page.
+            let seal = coverage(abs(distance - 0.25) - 0.25, edge_aa);
+            composite(&result, vec3f(0.0, 0.0, 0.0), min(1.0, rim_k) * 0.46 * seal);
+
+            // Half a point of light inside the edge, nearly all of it on top.
+            let line = coverage(abs(distance + 0.26) - 0.26, edge_aa);
+            let lit = 0.035 + 0.5 * glint_k * pow(top, 1.7) + 0.02 * bottom;
+            composite(&result, vec3f(0.95, 0.97, 1.0), rim_k * lit * line);
+        }
     }
+
+    // The dots keep their own plate while hover Lock -> Submit widens the pill.
+    let dot_plate = vec2f(u.wing.x, 0.0);
+    let dot_half_size = vec2f(select(half_size.x, u.wing.y, u.wing.y > 0.5), half_size.y);
 
     if (!dots_only && u.glow > 0.01) {
         let reach = 34.0 + 20.0 * u.glow;
-        let t = clamp(length(point) / reach, 0.0, 1.0);
+        let t = clamp(length(point - dot_plate) / reach, 0.0, 1.0);
         let strength = select(0.19, 0.3, dark) * 0.55 * min(1.0, u.glow);
         let middle = mix(u.base.rgb, u.core.rgb, 0.5);
         composite(&result, mix(middle, u.base.rgb, t), strength * (1.0 - t) * shape);
@@ -311,7 +377,7 @@ fn dot_scope_fragment(in: Varyings) -> @location(0) vec4f {
                 continue;
             }
             let center = (vec2f(f32(i), f32(j)) - center_offset) * pitch + shift;
-            let cap = -rounded_box(center, half_size, radius);
+            let cap = -rounded_box(center - dot_plate, dot_half_size, radius);
             let mask = sstep(1.4, 4.6, cap);
             if (mask <= 0.0) {
                 continue;
@@ -330,18 +396,280 @@ fn dot_scope_fragment(in: Varyings) -> @location(0) vec4f {
             let color = mix(u.base.rgb, u.core.rgb, core);
             let from_center = length(point - center);
             if (!dots_only && power > 0.05) {
+                // Glass keeps its body's colour, so a lit dot's halo is a
+                // third of the stock one.
+                let halo = select(0.132, 0.044, glass_hud);
                 composite(
                     &result,
                     color,
-                    0.132 * power * power * mask * shape * coverage(from_center - dot_radius * 2.0, aa));
+                    halo * power * power * mask * shape * coverage(from_center - dot_radius * 2.0, aa));
             }
             composite(&result, color, alpha * mask * shape * coverage(from_center - dot_radius, aa));
         }
     }
 
     result *= u.opacity;
+    // The Liquid Glass capsule never reaches the window's edge: whatever its shadow
+    // or widened plate leaves there fades out over the last 4 pt so the overlay
+    // never shows a faint rectangle.
+    if (glass_hud) {
+        let edge = min(min(position.x, u.resolution.x - position.x), min(position.y, u.resolution.y - position.y));
+        result *= sstep(0.0, 4.0 * u.backing_scale, edge);
+    }
     // The island is part of the notch, solid black however faded the
     // plate's contents are.
+    if (in_island) {
+        result.a += island_shape * (1.0 - result.a);
+    }
+    return for_target(dithered(result, position));
+}
+
+fn glow(distance: f32, radius: f32) -> f32 {
+    let outside = max(distance, 0.0);
+    return exp2(-outside * outside / max(radius * radius, 0.001));
+}
+
+fn screen(destination: ptr<function, vec4f>, color: vec3f, amount_in: f32) {
+    let amount = clamp(amount_in, 0.0, 1.0);
+    (*destination) = vec4f(1.0 - (1.0 - (*destination).rgb) * (1.0 - color * amount), (*destination).a);
+}
+
+// Restored classic slim capsule / red recording bar (`48b588424^`, Labs ›
+// Classic indicator). Reads its frame inputs from `u: DotUniforms` (`classic.rs`)
+// so `DotUniforms` and `dot_scope_fragment` stay untouched.
+@fragment
+fn classic_indicator_fragment(in: Varyings) -> @location(0) vec4f {
+    let uv = in.uv;
+    let position = uv * u.resolution;
+    let fit = max(u.plate_layout.z, 0.01);
+    let scale = max(u.scale, 0.001) * fit;
+    let window_point = (position - u.resolution * 0.5) / max(u.backing_scale, 0.01);
+    let point = (window_point - u.plate_layout.xy) / scale;
+    let half_size = vec2f(u.width, u.height) * 0.5;
+    let radius = u.height * 0.5;
+    let distance = rounded_box(point, half_size, radius);
+    let lifecycle_softness = max(u.softness, 0.0);
+    let edge = (max(fwidth(distance), 0.32) + lifecycle_softness * 0.72)
+        / max(u.scale, 0.001);
+    let in_island = u.plate_layout.w > 0.5;
+    var island_shape = 1.0;
+    if (in_island) {
+        let island_aa = 0.75 / max(u.backing_scale, 0.01);
+        island_shape = coverage(island_distance(window_point, u.island), island_aa);
+    }
+    let shape = coverage(distance, edge) * island_shape;
+    let detail_clarity = exp2(-lifecycle_softness * 0.34);
+    var result = vec4f(0.0);
+
+    let time = u.pitch;
+    let average_power = clamp(u.columns, 0.0, 1.0);
+    let peak_power = clamp(u.rows, 0.0, 1.0);
+    let processing = clamp(u.glow, 0.0, 1.0);
+    let post_processing = clamp(u.grid, 0.0, 1.0);
+    let capturing = clamp(u.live, 0.0, 1.0);
+    let editing = clamp(u.cool, 0.0, 1.0);
+    let queued_count = min(u.dark, 4.0);
+    let line_style = u.base.x;
+    let line_count = u.base.y;
+    let line_curvature = u.base.z;
+    let line_speed = u.base.w;
+    let line_sharpness = u.core.x;
+    let line_glow = u.core.y;
+    let sphere_depth = u.core.z;
+    let light_angle = u.core.w;
+    let sphere_outline = clamp(u.plate.x, 0.0, 1.0);
+    let completion = clamp(u.plate.y, 0.0, 1.0);
+    let recording_flash = clamp(u.plate.z, 0.0, 1.0) * (1.0 - processing);
+    let completion_flash = sstep(0.0, 0.16, completion)
+        * (1.0 - sstep(0.32, 1.0, completion));
+    let recording = 1.0 - processing;
+    let circularity = 1.0 - sstep(0.5, 2.25, abs(u.width - u.height));
+
+    let red_accent = mix(
+        vec3f(1.0, 0.025, 0.035),
+        vec3f(0.05, 0.85, 0.58),
+        editing);
+    let blue_accent = vec3f(0.1, 0.34, 1.0);
+    let violet_accent = vec3f(0.64, 0.2, 1.0);
+    let pipeline_accent = mix(blue_accent, violet_accent, post_processing);
+    let accent = mix(red_accent, pipeline_accent, processing);
+
+    let average_activation = sstep(0.0, 0.1, average_power);
+    var outer = recording * (
+        glow(distance, 4.0 + lifecycle_softness * 0.5) * average_power * 0.72
+        + glow(distance, 8.0 + lifecycle_softness) * average_power * 0.36);
+    outer += processing * glow(distance, 2.6 + lifecycle_softness) * 0.045;
+    outer += glow(distance, 6.0 + lifecycle_softness * 0.5) * completion_flash * 0.22;
+    outer += glow(distance, 7.0 + lifecycle_softness * 0.5) * recording_flash * 0.5;
+    composite(&result, accent, outer * (1.0 - shape) * island_shape);
+
+    var recording_base = mix(
+        vec3f(0.5, 0.0, 0.0),
+        vec3f(1.0, 0.0, 0.0),
+        average_power);
+    recording_base = mix(recording_base, vec3f(0.0, 0.48, 0.3), editing);
+    recording_base = mix(recording_base, vec3f(1.0, 0.08, 0.06), recording_flash * 0.72);
+    let sphere_light = clamp(0.48 - point.x * 0.035 - point.y * 0.045, 0.0, 1.0);
+    let blue_base = mix(
+        vec3f(0.0, 0.02, 0.32),
+        vec3f(0.04, 0.18, 0.68),
+        sphere_light);
+    let violet_base = mix(
+        vec3f(0.12, 0.0, 0.3),
+        vec3f(0.38, 0.04, 0.68),
+        sphere_light);
+    let pipeline_base = mix(blue_base, violet_base, post_processing);
+    let base = mix(recording_base, pipeline_base, processing);
+    composite(&result, base, shape);
+
+    let inside_edge = clamp(-distance / 4.0, 0.0, 1.0);
+    let inner_edge = shape * (1.0 - inside_edge);
+    let inner_edge_strength = mix(0.48, 0.07, processing);
+    composite(&result, accent, inner_edge * inner_edge_strength);
+
+    // Match the original Hex recording stack: a padded red fill, a nearly
+    // full-width white beam, and a broad peak-driven red glow.
+    let beam_point = point - vec2f(0.0, -0.5);
+    let red_fill_distance = rounded_box(beam_point, vec2f(22.0, 2.0), 2.0);
+    let red_fill = glow(red_fill_distance, 2.0) * shape;
+    screen(&result, red_accent, red_fill * average_activation * recording * detail_clarity);
+
+    let white_beam_distance = rounded_box(beam_point, vec2f(21.0, 1.0), 1.0);
+    let white_beam = glow(white_beam_distance, 1.0) * shape;
+    screen(
+        &result,
+        vec3f(1.0),
+        white_beam * average_activation * 0.56 * recording * detail_clarity);
+
+    let peak_half_width = 22.0 * min(peak_power + 0.6, 1.0);
+    let peak_distance = rounded_box(beam_point, vec2f(peak_half_width, 2.0), 2.0);
+    let peak_beam = glow(peak_distance, 4.0) * shape;
+    screen(
+        &result,
+        red_accent,
+        peak_beam * sstep(0.0, 0.1, peak_power) * 0.5 * recording * detail_clarity);
+
+    // Derivatives need uniform control flow, so these are taken before the
+    // branches that use them.
+    let orb_radius = u.height * 0.5 - 0.6;
+    let orb_distance = length(point) - orb_radius;
+    let orb_edge = max(fwidth(orb_distance), 0.26);
+    let curvature = mix(0.0, 3.0, clamp(line_curvature, 0.0, 1.0));
+    let sphere_uv = point / max(orb_radius, 0.001);
+    let sweep_coordinate = point.x + sphere_uv.y * sphere_uv.y * curvature;
+    let sweep_coordinate_width = fwidth(sweep_coordinate);
+    if (processing > 0.0) {
+        let orb_mask = coverage(orb_distance, orb_edge) * circularity * island_shape;
+        let surface_z = sqrt(max(1.0 - dot(sphere_uv, sphere_uv), 0.0));
+        let depth = mix(0.55, 1.45, clamp(sphere_depth, 0.0, 1.0));
+        let normal_z = pow(surface_z, depth);
+        let light_phase = light_angle * TAU + time * line_speed * 0.22;
+        let light_direction = vec2f(cos(light_phase), sin(light_phase));
+        let light = clamp(
+            0.32 + dot(sphere_uv, light_direction) * 0.18 + normal_z * 0.28,
+            0.0,
+            1.0);
+        let orb_shadow = mix(vec3f(0.0, 0.015, 0.24), vec3f(0.1, 0.0, 0.26), post_processing);
+        let orb_light = mix(vec3f(0.05, 0.22, 0.72), vec3f(0.4, 0.05, 0.7), post_processing);
+        composite(&result, mix(orb_shadow, orb_light, light), orb_mask * processing * detail_clarity);
+
+        let rim = pow(1.0 - normal_z, 2.4);
+        composite(&result, pipeline_accent, rim * orb_mask * processing * 0.3 * detail_clarity);
+
+        let style = clamp(line_style, 0.0, 2.0);
+        let sharpness = clamp(line_sharpness, 0.0, 1.0);
+        let blur_amount = 1.0 - sharpness;
+        let highlight_count = clamp(round(line_count), 1.0, 6.0);
+        var shine = 0.0;
+        var soft_shine = 0.0;
+        if (style < 0.5) {
+            let focus = clamp(
+                dot(sphere_uv, light_direction) * 0.55 + normal_z * 0.72,
+                0.0,
+                1.0);
+            shine = pow(focus, mix(3.0, 12.0, sharpness));
+        } else if (style < 1.5) {
+            let longitude = atan2(sphere_uv.x, normal_z) / TAU;
+            let travel = time * line_speed * 0.11;
+            for (var index = 0; index < 6; index++) {
+                if (f32(index) >= highlight_count) {
+                    break;
+                }
+                let offset = f32(index) / highlight_count;
+                let angular_delta = fract(longitude - travel - offset + 0.5) - 0.5;
+                let angular_distance = abs(angular_delta);
+                let core = exp2(-pow(angular_distance / 0.018, 2.0));
+                let halo_radius = mix(0.025, 0.14, blur_amount);
+                let halo = exp2(-pow(angular_distance / halo_radius, 2.0));
+                shine = max(shine, core);
+                soft_shine = max(soft_shine, halo);
+            }
+        } else {
+            let sweep_travel = orb_radius * 2.0 + 18.0;
+            let sweep_start = (time * 38.0 * line_speed) % sweep_travel - orb_radius - 7.0;
+            let spacing = mix(7.0, 2.8, (highlight_count - 1.0) / 5.0);
+            for (var index = 0; index < 6; index++) {
+                if (f32(index) >= highlight_count) {
+                    break;
+                }
+                let line_distance = abs(sweep_coordinate - (sweep_start - f32(index) * spacing));
+                let aa = max(sweep_coordinate_width, 0.24);
+                let band = 1.0 - sstep(
+                    mix(1.4, 0.25, sharpness) - aa,
+                    mix(4.8, 1.5, sharpness) + aa,
+                    line_distance);
+                shine = max(shine, band);
+            }
+        }
+        let shine_color = mix(vec3f(0.66, 0.84, 1.0), vec3f(0.92, 0.72, 1.0), post_processing);
+        let shine_strength = mix(0.16, 0.68, clamp(line_glow, 0.0, 1.0));
+        let surface_wrap = orb_mask * mix(0.28, 1.0, normal_z);
+        let rim_spill = (1.0 - orb_mask) * glow(orb_distance, 2.2) * island_shape;
+        composite(
+            &result,
+            shine_color,
+            soft_shine * (surface_wrap + rim_spill * 0.72) * processing * blur_amount
+                * shine_strength * 0.52
+                * detail_clarity);
+        composite(
+            &result,
+            shine_color,
+            shine * surface_wrap * processing * shine_strength
+                * mix(1.0, 0.36, blur_amount) * detail_clarity);
+    }
+
+    for (var index = 0; index < 4; index++) {
+        if (f32(index) >= queued_count) {
+            break;
+        }
+        let center = vec2f(
+            u.width * 0.5 + 10.0 + f32(index) * 3.4,
+            0.0);
+        let dot_distance = length(point - center) - 0.68;
+        let dot_coverage = coverage(dot_distance, 0.22) * island_shape;
+        var leading_processing = 0.0;
+        if (index == 0) {
+            leading_processing = post_processing * capturing;
+        }
+        let queued_blue = vec3f(0.12, 0.58, 1.0);
+        let dot_color = mix(queued_blue, violet_accent, leading_processing);
+        composite(&result, dot_color, dot_coverage * select(0.52, 0.92, index == 0));
+    }
+
+    screen(&result, vec3f(0.72, 0.88, 1.0), shape * completion_flash * 0.32);
+    let completion_rim = exp2(-pow(abs(distance) / 0.72, 2.0)) * island_shape;
+    screen(&result, vec3f(0.82, 0.93, 1.0), completion_rim * completion_flash * 0.58);
+
+    let processing_stroke = mix(0.04, 0.4, sphere_outline);
+    let stroke = coverage(
+        abs(distance) - 0.4,
+        0.38 + lifecycle_softness * 0.3) * island_shape * mix(0.56, processing_stroke, processing) * detail_clarity;
+    composite(&result, mix(accent, vec3f(1.0), 0.1), stroke);
+    screen(&result, vec3f(1.0, 0.2, 0.16), shape * recording_flash * 0.36);
+    let recording_flash_rim = exp2(-pow(abs(distance) / 0.9, 2.0)) * island_shape;
+    screen(&result, vec3f(1.0, 0.58, 0.48), recording_flash_rim * recording_flash * 0.82);
+
+    result *= u.opacity;
     if (in_island) {
         result.a += island_shape * (1.0 - result.a);
     }

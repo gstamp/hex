@@ -27,7 +27,7 @@ use crate::dictation::vocabulary::{self, VocabularyEntry};
 
 /// The wire version of [`ControlRequest`] and [`ControlResponse`]. A change
 /// that breaks either shape increments it.
-pub const CONTROL_VERSION: u32 = 4;
+pub const CONTROL_VERSION: u32 = 6;
 
 /// What a capture command does. Commands are idempotent: starting while
 /// recording or stopping while idle changes nothing and succeeds.
@@ -117,7 +117,13 @@ pub enum ControlCommand {
         #[serde(default)]
         title: Option<String>,
     },
-    MeetingStop,
+    /// Stop & Transcribe. With `id` (the id `hex status` and
+    /// `hex meetings list --json` print), only that meeting: another one
+    /// recording answers `meeting-mismatch` and keeps recording.
+    MeetingStop {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
     MeetingCopyLast,
     /// Move a finished meeting to the Trash, as the Meetings pane's Delete
     /// does: its exported Markdown and notes file, then its recording folder.
@@ -157,14 +163,6 @@ pub enum ControlCommand {
     /// Replay the first-run onboarding in the window (dev, test, and local
     /// builds); settings, history, models, and permissions stay.
     OnboardingReset,
-    /// Open the window on a playground story (Labs).
-    WindowStory {
-        story: String,
-        #[serde(default)]
-        variant: Option<String>,
-        #[serde(default)]
-        play: bool,
-    },
     HistoryClear,
     CheckForUpdates,
     /// Report Launch at Login, or turn it on or off.
@@ -240,6 +238,10 @@ pub enum ControlReply {
     Done {
         message: String,
         changed: bool,
+        /// `meeting-record`: the recording's id, once it is confirmed
+        /// recording (absent on a reply sent before then).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
     },
     Status(Box<StatusReport>),
     Settings {
@@ -274,6 +276,17 @@ impl ControlReply {
         Self::Done {
             message: message.into(),
             changed: true,
+            id: None,
+        }
+    }
+
+    /// A done reply naming what it acted on, such as the recording a
+    /// `meeting-record` confirmed.
+    pub fn done_with_id(message: impl Into<String>, id: impl Into<String>) -> Self {
+        Self::Done {
+            message: message.into(),
+            changed: true,
+            id: Some(id.into()),
         }
     }
 
@@ -281,6 +294,7 @@ impl ControlReply {
         Self::Done {
             message: message.into(),
             changed: false,
+            id: None,
         }
     }
 
@@ -697,8 +711,29 @@ impl From<CaptureSnapshot> for CaptureReport {
 pub struct MeetingReport {
     /// idle, starting, recording, stopping, or transcribing.
     pub state: String,
+    /// The recording's meeting id (recording or stopping, and with Labs ›
+    /// Meeting events for other apps transcribing), as
+    /// `hex meetings list --json` prints it.
+    pub id: Option<String>,
     pub title: Option<String>,
     pub elapsed_seconds: Option<u64>,
+    /// While recording or stopping with Labs › Meeting status in the API
+    /// on: when the recording started, in Unix epoch milliseconds, the same
+    /// on every poll.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
+    /// While `transcribing` with Labs › Meeting status in the API on: how
+    /// much of the recording the final transcript has covered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcription: Option<TranscriptionProgress>,
+}
+
+/// The audio a meeting's final transcript has covered, out of what it reads
+/// again after the stop (tracks the live transcript finished count for none).
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct TranscriptionProgress {
+    pub transcribed_ms: u64,
+    pub total_ms: u64,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -856,19 +891,50 @@ pub fn model_selection(
     model: &str,
     language: Option<&str>,
 ) -> Result<crate::transcription::models::TranscriptionSelection, ControlError> {
-    model_selection_where(settings, model, language, crate::labs::k_quant_models())
+    let labs = ModelLabs {
+        k_quants: crate::labs::k_quant_models(),
+        parakeet_ultra: crate::labs::parakeet_ultra(),
+    };
+    model_selection_where(settings, model, language, labs)
 }
 
-/// [`model_selection`] against `k_quants` rather than this process's Labs
-/// switch, so a test can run either side of Labs › Smaller model files.
+/// [`model_selection`] against the Labs `settings` turn on rather than this
+/// process's switches, so `hex settings apply` can turn a model's lab on and
+/// choose the model in one payload.
+pub fn model_selection_in(
+    settings: &crate::app_settings::AppSettings,
+    model: &str,
+    language: Option<&str>,
+) -> Result<crate::transcription::models::TranscriptionSelection, ControlError> {
+    use crate::labs::Feature;
+    let policy = crate::policy::Policy::current();
+    let labs = ModelLabs {
+        k_quants: Feature::KQuantModels.enabled_under(settings, policy),
+        parakeet_ultra: Feature::ParakeetUltra.enabled_under(settings, policy),
+    };
+    model_selection_where(settings, model, language, labs)
+}
+
+/// The Labs that gate which models can be chosen.
+#[derive(Clone, Copy)]
+struct ModelLabs {
+    /// Labs › Smaller model files.
+    k_quants: bool,
+    /// Labs › Parakeet Ultra.
+    parakeet_ultra: bool,
+}
+
+/// [`model_selection`] against `labs` rather than this process's Labs
+/// switches, so a test can run either side of them.
 fn model_selection_where(
     settings: &crate::app_settings::AppSettings,
     model: &str,
     language: Option<&str>,
-    k_quants: bool,
+    labs: ModelLabs,
 ) -> Result<crate::transcription::models::TranscriptionSelection, ControlError> {
     use crate::transcription::custom_models::{self, Status};
     use crate::transcription::models::TranscriptionModelId;
+    let k_quants = labs.k_quants;
     let parsed = model.parse::<TranscriptionModelId>().ok();
     // A compatible file found on this computer becomes usable here: hashed
     // in full once (against the hub's blob name) and recorded in place.
@@ -910,7 +976,7 @@ fn model_selection_where(
             ));
         }
     }
-    if parsed == Some(TranscriptionModelId::ParakeetUltra) && !crate::labs::parakeet_ultra() {
+    if parsed == Some(TranscriptionModelId::ParakeetUltra) && !labs.parakeet_ultra {
         return Err(ControlError::new(
             "model-unavailable",
             format!(
@@ -933,7 +999,10 @@ fn model_selection_where(
         ));
     }
     let id = parsed
-        .filter(|id| crate::transcription::models::definition(*id).available_where(k_quants))
+        .filter(|id| {
+            let definition = crate::transcription::models::definition(*id);
+            definition.available_where(k_quants, labs.parakeet_ultra)
+        })
         .ok_or_else(|| {
             ControlError::new(
                 "unknown-model",
@@ -947,7 +1016,8 @@ fn model_selection_where(
         selection.language = language.into();
     }
     let definition = crate::transcription::models::definition(id);
-    crate::transcription::models::validate_where(&selection, k_quants).map_err(|error| {
+    let ultra = labs.parakeet_ultra;
+    crate::transcription::models::validate_where(&selection, k_quants, ultra).map_err(|error| {
         let supported = if definition.languages.contains(&"*") {
             "any language code Hex knows (en, de, fr, ja, …)".to_owned()
         } else {
@@ -1106,8 +1176,12 @@ mod tests {
         let k_quant = import(&write("k.gguf", 14, 256), TensorTypes::WITH_K_QUANTS);
         let plain = import(&write("plain.gguf", 8, 64), TensorTypes::STANDARD);
         let settings = crate::app_settings::AppSettings::default();
-        let error =
-            model_selection_where(&settings, k_quant.as_str(), Some("en"), false).unwrap_err();
+        let labs = |k_quants| ModelLabs {
+            k_quants,
+            parakeet_ultra: false,
+        };
+        let error = model_selection_where(&settings, k_quant.as_str(), Some("en"), labs(false))
+            .unwrap_err();
         assert_eq!(error.code, "model-unavailable");
         assert!(
             error
@@ -1121,18 +1195,44 @@ mod tests {
             "{}",
             error.message
         );
-        let chosen = model_selection_where(&settings, k_quant.as_str(), Some("en"), true).unwrap();
+        let chosen =
+            model_selection_where(&settings, k_quant.as_str(), Some("en"), labs(true)).unwrap();
         assert_eq!(
             chosen.model,
             crate::transcription::models::TranscriptionModelId::Custom(k_quant)
         );
         // The lab gates only these weights: an Q8_0 import is chosen with it
         // off.
-        let chosen = model_selection_where(&settings, plain.as_str(), Some("en"), false).unwrap();
+        let chosen =
+            model_selection_where(&settings, plain.as_str(), Some("en"), labs(false)).unwrap();
         assert_eq!(
             chosen.model,
             crate::transcription::models::TranscriptionModelId::Custom(plain)
         );
+        // `hex settings apply` turns the lab on and chooses these weights in
+        // one payload, while this process's own switch stays off (the lab is
+        // macOS only).
+        if cfg!(target_os = "macos") {
+            let rules = settings::ShortcutRules {
+                key_named: |name| Err(format!("no key {name}")),
+                rule: |_, _| Ok(()),
+            };
+            let payload = serde_json::json!({
+                "transcription.model": k_quant.as_str(),
+                "labs.k_quant_models": true,
+            });
+            let refused = serde_json::json!({ "transcription.model": k_quant.as_str() });
+            let error =
+                settings::apply_all(&settings, refused.as_object().unwrap(), &rules).unwrap_err();
+            assert_eq!(error.code, "model-unavailable");
+            let change =
+                settings::apply_all(&settings, payload.as_object().unwrap(), &rules).unwrap();
+            assert!(change.settings.labs.k_quant_models);
+            assert_eq!(
+                change.settings.transcription.model,
+                crate::transcription::models::TranscriptionModelId::Custom(k_quant)
+            );
+        }
         crate::transcription::custom_models::remove(k_quant).unwrap();
         crate::transcription::custom_models::remove(plain).unwrap();
         crate::transcription::models::set_test_models_dir(None);
@@ -1210,9 +1310,9 @@ mod tests {
             PRINT_WAIT + Duration::from_secs(5)
         );
         assert_eq!(
-            serde_json::from_str::<ControlRequest>(
-                r#"{"version":4,"command":"dictation","action":"stop"}"#
-            )
+            serde_json::from_str::<ControlRequest>(&format!(
+                r#"{{"version":{CONTROL_VERSION},"command":"dictation","action":"stop"}}"#
+            ))
             .unwrap()
             .command,
             ControlCommand::Dictation {
@@ -1226,9 +1326,9 @@ mod tests {
     /// `cancel` discards the recording, and takes neither flag.
     #[test]
     fn cancel_parses_and_takes_no_flags() {
-        let cancel = serde_json::from_str::<ControlRequest>(
-            r#"{"version":4,"command":"dictation","action":"cancel"}"#,
-        )
+        let cancel = serde_json::from_str::<ControlRequest>(&format!(
+            r#"{{"version":{CONTROL_VERSION},"command":"dictation","action":"cancel"}}"#
+        ))
         .unwrap();
         let ControlCommand::Dictation { action, .. } = cancel.command else {
             panic!("a dictation command");
@@ -1277,7 +1377,10 @@ mod tests {
             ControlCommand::MeetingRecord {
                 title: Some("Design sync".into()),
             },
-            ControlCommand::MeetingStop,
+            ControlCommand::MeetingStop { id: None },
+            ControlCommand::MeetingStop {
+                id: Some("1790000500000-1002".into()),
+            },
             ControlCommand::MeetingCopyLast,
             ControlCommand::MeetingDelete {
                 id: "1790000500000-1002".into(),
@@ -1305,11 +1408,6 @@ mod tests {
             },
             ControlCommand::WindowHide,
             ControlCommand::OnboardingReset,
-            ControlCommand::WindowStory {
-                story: "HUD/Processing".into(),
-                variant: Some("2".into()),
-                play: true,
-            },
             ControlCommand::HistoryClear,
             ControlCommand::CheckForUpdates,
             ControlCommand::LaunchAtLogin {
@@ -1326,9 +1424,10 @@ mod tests {
         ] {
             round_trip_request(command);
         }
-        let request: ControlRequest =
-            serde_json::from_str(r#"{"version":4,"command":"vocabulary-add","term":"Rune"}"#)
-                .unwrap();
+        let request: ControlRequest = serde_json::from_str(&format!(
+            r#"{{"version":{CONTROL_VERSION},"command":"vocabulary-add","term":"Rune"}}"#
+        ))
+        .unwrap();
         assert_eq!(
             request.command,
             ControlCommand::VocabularyAdd {
@@ -1382,7 +1481,21 @@ mod tests {
         .unwrap();
         assert_eq!(
             json,
-            serde_json::json!({"version": 4, "command": "meeting-record", "title": "Standup"})
+            serde_json::json!({"version": CONTROL_VERSION, "command": "meeting-record",
+                "title": "Standup"})
+        );
+        // A plain stop stays as it was; one naming a meeting adds its id.
+        let stop: ControlRequest = serde_json::from_value(
+            serde_json::json!({"version": CONTROL_VERSION, "command": "meeting-stop"}),
+        )
+        .unwrap();
+        assert_eq!(stop.command, ControlCommand::MeetingStop { id: None });
+        assert_eq!(
+            serde_json::to_value(ControlRequest::new(ControlCommand::MeetingStop {
+                id: None
+            }))
+            .unwrap(),
+            serde_json::json!({"version": CONTROL_VERSION, "command": "meeting-stop"})
         );
         // A meeting delete names its id, and nothing else.
         let json = serde_json::to_value(ControlRequest::new(ControlCommand::MeetingDelete {
@@ -1391,26 +1504,34 @@ mod tests {
         .unwrap();
         assert_eq!(
             json,
-            serde_json::json!({"version": 4, "command": "meeting-delete",
+            serde_json::json!({"version": CONTROL_VERSION, "command": "meeting-delete",
                 "id": "1790000500000-1002"})
         );
         // Optional fields may be left out.
-        let request: ControlRequest =
-            serde_json::from_str(r#"{"version":4,"command":"quit"}"#).unwrap();
+        let request: ControlRequest = serde_json::from_str(&format!(
+            r#"{{"version":{CONTROL_VERSION},"command":"quit"}}"#
+        ))
+        .unwrap();
         assert_eq!(request.command, ControlCommand::Quit { force: false });
-        assert!(serde_json::from_str::<ControlRequest>(r#"{"version":4,"command":"x"}"#).is_err());
-        let capture: ControlRequest =
-            serde_json::from_str(r#"{"version":4,"command":"scrawl-capture","action":"stop"}"#)
-                .unwrap();
+        assert!(
+            serde_json::from_str::<ControlRequest>(&format!(
+                r#"{{"version":{CONTROL_VERSION},"command":"x"}}"#
+            ))
+            .is_err()
+        );
+        let capture: ControlRequest = serde_json::from_str(&format!(
+            r#"{{"version":{CONTROL_VERSION},"command":"scrawl-capture","action":"stop"}}"#
+        ))
+        .unwrap();
         assert_eq!(
             capture.command,
             ControlCommand::ScrawlCapture {
                 action: ScrawlCaptureAction::Stop
             }
         );
-        let send: ControlRequest = serde_json::from_str(
-            r#"{"version":4,"command":"scrawl-capture-send","capture":"latest"}"#,
-        )
+        let send: ControlRequest = serde_json::from_str(&format!(
+            r#"{{"version":{CONTROL_VERSION},"command":"scrawl-capture-send","capture":"latest"}}"#
+        ))
         .unwrap();
         assert_eq!(
             send.command,
@@ -1459,10 +1580,30 @@ mod tests {
     }
 
     #[test]
+    fn done_names_an_id_only_when_it_has_one() {
+        let plain = ControlResponse::from(ControlReply::done("Started"));
+        let plain = serde_json::to_value(plain).unwrap();
+        assert_eq!(plain.get("id"), None);
+        let named = serde_json::to_value(ControlResponse::from(ControlReply::done_with_id(
+            "Recording “Design sync”",
+            "1790000500000-1002",
+        )))
+        .unwrap();
+        assert_eq!(named["id"], "1790000500000-1002");
+        assert_eq!(named["changed"], true);
+        let old: ControlResponse = serde_json::from_value(serde_json::json!(
+            {"version": CONTROL_VERSION, "status": "done", "message": "Started", "changed": true}
+        ))
+        .unwrap();
+        assert_eq!(old.reply, ControlReply::done("Started"));
+    }
+
+    #[test]
     fn every_reply_round_trips() {
         for reply in [
             ControlReply::done("Started dictation"),
             ControlReply::unchanged("Already recording"),
+            ControlReply::done_with_id("Recording “Design sync”", "1790000500000-1002"),
             ControlReply::Status(Box::default()),
             ControlReply::Settings {
                 settings: vec![settings::SettingValue {
@@ -1538,13 +1679,15 @@ mod tests {
         .unwrap();
         assert_eq!(
             json,
-            serde_json::json!({"version": 4, "status": "transcript", "text": "Ship it."})
+            serde_json::json!({"version": CONTROL_VERSION, "status": "transcript",
+                "text": "Ship it."})
         );
         let json =
             serde_json::to_value(ControlResponse::from(ControlReply::error("busy", "x"))).unwrap();
         assert_eq!(
             json,
-            serde_json::json!({"version": 4, "status": "error", "code": "busy", "message": "x"})
+            serde_json::json!({"version": CONTROL_VERSION, "status": "error", "code": "busy",
+                "message": "x"})
         );
     }
 
@@ -1627,10 +1770,7 @@ mod tests {
         let french = pick("whisper_large_v3_turbo", Some("fr")).unwrap();
         assert_eq!(french.language, "fr");
         // Whisper's wildcard takes any language Hex knows, not any string.
-        for (model, language) in [
-            ("whisper_large_v3_turbo", "klingon"),
-            ("sense_voice_small", "de"),
-        ] {
+        for (model, language) in [("whisper_large_v3_turbo", "klingon"), ("parakeet_v2", "de")] {
             assert_eq!(
                 pick(model, Some(language)).unwrap_err().code,
                 "invalid-value",
