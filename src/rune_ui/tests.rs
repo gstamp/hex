@@ -4552,6 +4552,8 @@ fn goldens() {
             "mac-labs",
             "mac-labs-link",
             "mac-labs-yolo-mode",
+            // Labs › Cancel in any mode: Hold's cancel row (issue 3399).
+            "hold-cancel",
             "output",
             "modes",
             "modes-picker",
@@ -4560,6 +4562,8 @@ fn goldens() {
             // the toast of the file running with its progress.
             "drop-hover",
             "drop-running",
+            // General's Agent setup sheet, an agent in each state.
+            "mac-settings-agent-setup",
         ] {
             check_golden(scene, dark, PANE_SIZE);
         }
@@ -4579,6 +4583,7 @@ fn goldens() {
 
 mod application_picker;
 mod drop_transcribe;
+mod meeting_again;
 mod onboarding_check;
 mod panes;
 
