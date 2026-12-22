@@ -63,8 +63,9 @@ pub(crate) enum ControllerCommand {
     /// Discard from the recording capsule's ✕: stop capture, skip the final
     /// transcript, and move the recording to the Trash.
     Discard,
-    /// Import a local audio file as a meeting (macOS; Labs › Import audio).
-    Import(PathBuf),
+    /// Import a local audio file as a meeting (macOS; Meetings › Import
+    /// audio…, or `hex meetings import`).
+    Import(meeting::import_request::ImportRequest),
     /// Delete selected lines from a saved meeting's transcript
     /// (Labs › Delete transcript lines).
     DeleteTranscript {
@@ -77,6 +78,9 @@ pub(crate) enum ControllerCommand {
     /// Silence call playback to ears while Hex keeps recording and
     /// transcribing, or restore it (Labs › Meeting radar, macOS).
     SetPlaybackMuted(bool),
+    /// Pause the recording under way, leaving both tracks out until Resume,
+    /// or resume it (Labs › Pause meeting recordings, macOS).
+    SetRecordingPaused(bool),
     Summarize(String),
     /// Record a calendar meeting from its reminder, first opening its call
     /// link when `join`.
@@ -339,6 +343,7 @@ pub(crate) fn controller_loop(
         // gate with each packet, so audio is already back by then.
         crate::meeting::capture::reconcile_microphone_mute(crate::labs::meeting_microphone_mute());
         crate::meeting::radar::reconcile_lab(crate::labs::meeting_radar());
+        crate::meeting::pause::reconcile_lab(crate::labs::meeting_pause());
         poll_import(&mut importing, &events);
         let requested_commands = meeting_requests
             .try_iter()
@@ -351,7 +356,7 @@ pub(crate) fn controller_loop(
                 MeetingRequest::StopMeeting { id } => ControllerCommand::StopMeeting(id),
                 MeetingRequest::Toggle => ControllerCommand::Toggle,
                 MeetingRequest::Summarize(id) => ControllerCommand::Summarize(id),
-                MeetingRequest::Import(path) => ControllerCommand::Import(path),
+                MeetingRequest::Import(request) => ControllerCommand::Import(request),
                 MeetingRequest::DeleteTranscript { id, entries } => {
                     ControllerCommand::DeleteTranscript { id, entries }
                 }
@@ -571,7 +576,9 @@ fn handle_command(
         ControllerCommand::Import(_) if !enabled => {
             tracing::warn!("ignored an audio import while meetings are off");
         }
-        ControllerCommand::Import(path) => start_import(recording, importing, path, events),
+        ControllerCommand::Import(request) => {
+            start_import(recording, importing, request, events);
+        }
         ControllerCommand::DeleteTranscript { .. } if !enabled => {
             tracing::warn!("ignored a transcript edit while meetings are off");
         }
@@ -699,6 +706,15 @@ fn handle_command(
                 muted,
             ) {
                 tracing::info!(muted, "meeting playback mute set");
+            }
+        }
+        ControllerCommand::SetRecordingPaused(paused) => {
+            if crate::meeting::pause::request_pause(
+                recording.is_some(),
+                crate::labs::meeting_pause(),
+                paused,
+            ) {
+                tracing::info!(paused, "meeting recording pause set");
             }
         }
         ControllerCommand::Summarize(id) => start_notes(id, events),
@@ -998,6 +1014,7 @@ fn start_recording(
     // recording. Every recording begins with the microphone in.
     reminders.scheduler.clear();
     crate::meeting::capture::set_microphone_muted(false);
+    crate::meeting::pause::set_recording_paused(false);
     crate::meeting::capture::reset_track_activity();
     crate::meeting::radar::set_playback_muted(false);
     if automatic {
@@ -1100,6 +1117,7 @@ fn poll_recording(
             .ok_or_else(|| eyre!("recording disappeared"))?;
         // Labs › Mute the microphone while recording ends with its recording.
         crate::meeting::capture::set_microphone_muted(false);
+        crate::meeting::pause::set_recording_paused(false);
         crate::meeting::radar::set_playback_muted(false);
         match active
             .worker
@@ -2125,7 +2143,7 @@ mod tests {
         start_import(
             &mut recording,
             &mut None,
-            PathBuf::from("/tmp/call.m4a"),
+            meeting::import_request::ImportRequest::file(PathBuf::from("/tmp/call.m4a")),
             &events,
         );
         match received.try_recv() {
@@ -2139,11 +2157,12 @@ mod tests {
         let mut importing = Some(ImportWorker {
             worker: thread::spawn(|| Err(eyre!("not imported"))),
             file: "call.m4a".into(),
+            _claim: std::sync::Arc::new(meeting::import_request::ImportClaim::detached()),
         });
         start_import(
             &mut recording,
             &mut importing,
-            PathBuf::from("/tmp/call.m4a"),
+            meeting::import_request::ImportRequest::file(PathBuf::from("/tmp/call.m4a")),
             &events,
         );
         match received.try_recv() {
@@ -2236,6 +2255,36 @@ mod tests {
         );
         thread::sleep(Duration::from_millis(100));
         assert_eq!(QUERIES.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_browser_s_tabs_are_queried_by_its_canonical_id() {
+        use std::sync::Mutex;
+        static QUERIED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        fn recorded(bundle_id: &str) -> Result<ContextSnapshot> {
+            QUERIED.lock().unwrap().push(bundle_id.to_string());
+            Ok(banshee_tab())
+        }
+        // Windows names the browser holding the microphone by its executable.
+        let chrome = ActiveMicrophoneApplication {
+            pid: 3,
+            bundle_id: "chrome.exe".into(),
+            name: "Google Chrome".into(),
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut watch = BrowserWatch::new(recorded);
+        while watch.context(Some(&chrome), |_| false) == ContextSnapshot::default() {
+            assert!(Instant::now() < deadline, "the tab query never answered");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let mut watch = BrowserWatch::new(recorded);
+        while watch.recording_context(&chrome) == ContextSnapshot::default() {
+            assert!(Instant::now() < deadline, "the tab query never answered");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let queried = QUERIED.lock().unwrap();
+        assert!(!queried.is_empty());
+        assert!(queried.iter().all(|bundle| bundle == "com.google.Chrome"));
     }
 
     #[test]
@@ -2501,6 +2550,7 @@ mod tests {
             site: None,
             application_name: None,
             call: None,
+            web_app: None,
         }
     }
 
@@ -2602,6 +2652,36 @@ mod tests {
         assert_eq!(start.title, "Roadmap room");
         assert_eq!(start.meeting.title_source, meeting::TitleSource::Call);
         assert_eq!(start.meeting.calendar.unwrap().title, "design sync");
+    }
+
+    /// A browser call labelled after the Teams web app that started its
+    /// browser still takes the calendar meeting's title (#3872).
+    #[test]
+    fn a_web_app_labelled_browser_call_takes_the_calendar_title() {
+        let mut teams = happening_now("design sync");
+        teams.link = Some(crate::calendar::CallLink {
+            provider: CallProvider::Teams,
+            url: "https://teams.microsoft.com/l/meetup-join/1".into(),
+        });
+        let reminders = Reminders {
+            meetings: vec![teams],
+            ..Reminders::default()
+        };
+        let candidate = MeetingCandidate {
+            key: "meeting-chrome".into(),
+            title: MeetingSource::BrowserCall.label().into(),
+            source: MeetingSource::BrowserCall,
+            application: Some("com.google.Chrome".into()),
+            named: false,
+            site: None,
+            application_name: Some("Google Chrome".into()),
+            call: None,
+            web_app: Some("Microsoft Teams".into()),
+        };
+        let start = reminders.start_for(&candidate);
+        assert_eq!(start.title, "design sync");
+        assert_eq!(start.meeting.title.as_deref(), Some("design sync"));
+        assert_eq!(start.meeting.title_source, meeting::TitleSource::Calendar);
     }
 
     #[test]

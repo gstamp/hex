@@ -41,6 +41,9 @@ use catalog::is_helper_bundle_id;
 pub(crate) use catalog::{canonical_application_name, canonical_bundle_id_for, is_browser_id};
 
 #[cfg(target_os = "linux")]
+#[path = "microphone_activity/linux_web_app.rs"]
+mod linux_web_app;
+#[cfg(target_os = "linux")]
 #[path = "microphone_activity/linux.rs"]
 mod os;
 #[cfg(target_os = "windows")]
@@ -84,6 +87,17 @@ impl ActiveMicrophoneApplication {
 
     pub fn canonical_bundle_id(&self) -> Option<&'static str> {
         canonical_bundle_id_for(&self.bundle_id, Some(&self.name))
+    }
+
+    /// On Linux, the call service (Microsoft Teams for a Teams PWA) whose web
+    /// app a browser on the microphone was started as. It only labels the
+    /// call: the same browser process runs every other window too (#3872).
+    pub fn call_web_app_name(&self) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        if self.is_browser() {
+            return linux_web_app::call_web_app_name(self.pid);
+        }
+        None
     }
 
     fn dedup_key(&self) -> &str {
@@ -136,9 +150,10 @@ pub(crate) fn browser_process_objects(which: BrowserProcesses) -> Result<Vec<Aud
 }
 
 #[cfg(target_os = "macos")]
-/// The canonical bundle IDs of the running browsers, Hex excluded, each
-/// once: the apps a media command can be sent to by name.
-pub(crate) fn browser_applications(which: BrowserProcesses) -> Result<Vec<&'static str>> {
+/// The running browsers, Hex excluded, each once by the bundle ID a media
+/// command reaches it by: the browser's canonical one, or a Safari web app's
+/// own, whose media session is the web app's rather than Safari's (#4063).
+pub(crate) fn browser_applications(which: BrowserProcesses) -> Result<Vec<String>> {
     let mut applications: Vec<_> = browser_processes(which)?
         .into_iter()
         .map(|(_, application)| application)
@@ -149,27 +164,39 @@ pub(crate) fn browser_applications(which: BrowserProcesses) -> Result<Vec<&'stat
 }
 
 #[cfg(target_os = "macos")]
-/// Each browser process object with the canonical bundle ID of its browser.
-fn browser_processes(which: BrowserProcesses) -> Result<Vec<(AudioObjectID, &'static str)>> {
+/// Each browser process object with the bundle ID of its browser, or of the
+/// Safari web app it plays for.
+fn browser_processes(which: BrowserProcesses) -> Result<Vec<(AudioObjectID, String)>> {
     objc2::rc::autoreleasepool(|_| {
         let own_pid = std::process::id() as i32;
         let process_objects = property_vec::<AudioObjectID>(
             kAudioObjectSystemObject as AudioObjectID,
             kAudioHardwarePropertyProcessObjectList,
         )?;
+        let web_apps = std::cell::OnceCell::new();
         Ok(process_objects
             .into_iter()
             .filter_map(|process_object| {
                 let pid = property_value::<i32>(process_object, kAudioProcessPropertyPID).ok()?;
                 let bundle_id = property_cf_string(process_object, kAudioProcessPropertyBundleID)?;
-                // Safari plays through a WebKit process told apart only by its name.
-                let name = bundle_id
-                    .eq_ignore_ascii_case("com.apple.WebKit.GPU")
+                // Safari and its web apps play through a WebKit process told
+                // apart only by its name.
+                let webkit_gpu = bundle_id.eq_ignore_ascii_case("com.apple.WebKit.GPU");
+                let name = webkit_gpu
                     .then(|| running_application_info(pid))
                     .flatten()
                     .and_then(|(_, name)| name);
-                let application = canonical_bundle_id_for(&bundle_id, name.as_deref())
-                    .filter(|&application| is_browser_id(Some(application)))?;
+                let application = match canonical_bundle_id_for(&bundle_id, name.as_deref())
+                    .filter(|&application| is_browser_id(Some(application)))
+                {
+                    Some(application) => application.to_owned(),
+                    None if webkit_gpu => catalog::safari_web_app_for(
+                        name.as_deref()?,
+                        web_apps.get_or_init(safari_web_apps),
+                    )?
+                    .to_owned(),
+                    None => return None,
+                };
                 (pid != own_pid
                     && which.includes(
                         property_value::<u32>(process_object, kAudioProcessPropertyIsRunningOutput)
@@ -180,6 +207,24 @@ fn browser_processes(which: BrowserProcesses) -> Result<Vec<(AudioObjectID, &'st
             })
             .collect())
     })
+}
+
+#[cfg(target_os = "macos")]
+/// The running Safari web apps by (bundle ID, name).
+fn safari_web_apps() -> Vec<(String, String)> {
+    objc2_app_kit::NSWorkspace::sharedWorkspace()
+        .runningApplications()
+        .iter()
+        .filter_map(|application| {
+            let bundle_id = application.bundleIdentifier()?.to_string();
+            let prefix = catalog::SAFARI_WEB_APP_PREFIX;
+            let is_web_app = bundle_id
+                .get(..prefix.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(prefix));
+            let name = application.localizedName()?.to_string();
+            is_web_app.then_some((bundle_id, name))
+        })
+        .collect()
 }
 
 #[cfg(target_os = "macos")]

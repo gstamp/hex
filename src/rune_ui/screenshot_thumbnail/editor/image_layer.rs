@@ -5,14 +5,13 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use super::marks::{self, Mark, Rect};
+use super::marks::{Mark, Rect};
 
 /// File extensions accepted as dropped or clipboard-pasted image layers.
 pub(super) const IMAGE_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "webp", "gif", "tiff", "tif", "heic", "bmp",
 ];
 
-/// Maximum number of undo snapshots retained per open editor session.
 /// Maximum fraction of the canvas an inserted image initially fills on each axis.
 const INITIAL_FIT: f32 = 0.70;
 /// Minimum layer dimension, in points, so resized layers remain grabbable.
@@ -95,11 +94,13 @@ impl Corner {
     }
 }
 
-/// An undo/redo checkpoint of the editor's marks, crop, and active image selection.
+/// An undo/redo checkpoint of the editor's marks, crop, spotlight dimming, and
+/// active image selection. Index-based selection is cleared on restore.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Snapshot {
     pub(super) marks: Vec<Mark>,
     pub(super) crop: Option<Rect>,
+    pub(super) dim: u8,
     pub(super) selected_image: Option<u64>,
 }
 
@@ -190,6 +191,12 @@ pub(super) fn hit_corner(rect: Rect, at: [f32; 2], reach: f32) -> Option<Corner>
 /// Returns whether `at` lies inside `rect`.
 pub(super) fn hit_body([x, y, w, h]: Rect, at: [f32; 2]) -> bool {
     at[0] >= x && at[0] <= x + w && at[1] >= y && at[1] <= y + h
+}
+
+/// Translates a point in the visible viewport's local shot pixels to the
+/// original full-shot pixel coordinates used by all marks and image layers.
+pub(super) fn viewport_point(viewport: [f32; 4], at: [f32; 2]) -> [f32; 2] {
+    [viewport[0] + at[0], viewport[1] + at[1]]
 }
 
 /// Moves `start` by `delta`, keeping at least a small grab margin inside `canvas`.
@@ -287,12 +294,70 @@ pub(super) fn decode_png_bytes(bytes: &[u8]) -> anyhow::Result<DecodedImage> {
     })
 }
 
-/// Decodes PNG bytes directly, and on macOS converts JPEG/WebP/TIFF/HEIC/GIF/BMP
-/// through AppKit's `NSBitmapImageRep` / `NSImage`.
+/// Whether `bytes` begin a JPEG: its start-of-image marker, then any segment.
+pub(super) fn is_jpeg(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+}
+
+/// Decodes JPEG bytes into straight-alpha RGBA8 pixels.
+pub(super) fn decode_jpeg_bytes(bytes: &[u8]) -> anyhow::Result<DecodedImage> {
+    let image = image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg)?;
+    let rgba = image.into_rgba8();
+    let (width, height) = rgba.dimensions();
+    anyhow::ensure!(width > 0 && height > 0, "empty image");
+    Ok(DecodedImage {
+        width,
+        height,
+        rgba: rgba.into_raw(),
+    })
+}
+
+/// The pixels per point a JPEG's JFIF header marks it with: 72 dpi is one,
+/// and a header that only gives an aspect ratio is one.
+pub(super) fn jpeg_scale(bytes: &[u8]) -> f32 {
+    let mut at = 2;
+    while at + 4 <= bytes.len() {
+        if bytes[at] != 0xFF {
+            break;
+        }
+        let marker = bytes[at + 1];
+        // Standalone markers carry no length.
+        if marker == 0xD8 || marker == 0xD9 || (0xD0..=0xD7).contains(&marker) {
+            at += 2;
+            continue;
+        }
+        let length = usize::from(u16::from_be_bytes([bytes[at + 2], bytes[at + 3]]));
+        if length < 2 || at + 2 + length > bytes.len() {
+            break;
+        }
+        if marker == 0xE0 && length >= 16 && &bytes[at + 4..at + 9] == b"JFIF\0" {
+            let units = bytes[at + 11];
+            let x = f32::from(u16::from_be_bytes([bytes[at + 12], bytes[at + 13]]));
+            let dpi = match units {
+                1 => x,
+                2 => x * 2.54,
+                _ => return 1.0,
+            };
+            return (dpi / 72.0).round().max(1.0);
+        }
+        // The scan follows the headers; nothing after it describes density.
+        if marker == 0xDA {
+            break;
+        }
+        at += 2 + length;
+    }
+    1.0
+}
+
+/// Decodes PNG and JPEG bytes directly, and on macOS converts
+/// WebP/TIFF/HEIC/GIF/BMP through AppKit's `NSBitmapImageRep` / `NSImage`.
 pub(super) fn decode_image_bytes(bytes: &[u8]) -> anyhow::Result<DecodedImage> {
     const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
     if bytes.starts_with(PNG_MAGIC) {
         return decode_png_bytes(bytes);
+    }
+    if is_jpeg(bytes) {
+        return decode_jpeg_bytes(bytes);
     }
     #[cfg(target_os = "macos")]
     {
@@ -334,7 +399,8 @@ fn macos_bytes_to_png(bytes: &[u8]) -> Option<Vec<u8>> {
     })
 }
 
-/// Fallback macOS pasteboard image reader for formats outside Rune's PNG/TIFF fast path.
+/// Fallback macOS pasteboard image reader when Rune's clipboard image path
+/// returns `None` (for example WebP or PNGs over Rune's size limit).
 #[cfg(target_os = "macos")]
 pub(super) fn read_macos_clipboard_image() -> Option<DecodedImage> {
     use objc2::rc::autoreleasepool;
@@ -364,21 +430,29 @@ pub(super) fn read_macos_clipboard_image() -> Option<DecodedImage> {
     })
 }
 
-/// Uploads `decoded` pixels into a `rune::Image` and wraps them as an `ImageMark`.
-pub(super) fn build_image_mark(
+/// Uploads `decoded` pixels into a `rune::Image` on `cache` (or a local
+/// throwaway cache when `None`) and wraps them as an `ImageMark`. Warms the
+/// image so Rune starts its GPU upload immediately instead of deferring it
+/// and skipping the image's first frame.
+pub(super) fn build_image_mark_with_cache(
     id: u64,
     rect: Rect,
     decoded: DecodedImage,
+    cache: Option<&rune::ImageCache>,
 ) -> anyhow::Result<ImageMark> {
     let rgba = Arc::new(decoded.rgba);
-    let image =
-        rune::ImageCache::new(Arc::new(|| {})).rgba(decoded.width, decoded.height, (*rgba).clone());
+    let image = match cache {
+        Some(cache) => cache.rgba(decoded.width, decoded.height, (*rgba).clone()),
+        None => rune::ImageCache::new(Arc::new(|| {})).rgba(
+            decoded.width,
+            decoded.height,
+            (*rgba).clone(),
+        ),
+    };
     image
         .wait()
         .map_err(|_| anyhow::anyhow!("could not upload image layer"))?;
-    while image.pixels().size() == (0, 0) {
-        std::thread::yield_now();
-    }
+    image.warm();
     Ok(ImageMark {
         id,
         rect,
@@ -386,6 +460,16 @@ pub(super) fn build_image_mark(
         source_size: [decoded.width, decoded.height],
         image,
     })
+}
+
+/// Uploads `decoded` pixels with a local throwaway image cache.
+#[cfg(test)]
+pub(super) fn build_image_mark(
+    id: u64,
+    rect: Rect,
+    decoded: DecodedImage,
+) -> anyhow::Result<ImageMark> {
+    build_image_mark_with_cache(id, rect, decoded, None)
 }
 
 // ─── High-quality CPU compositing ────────────────────────────────────────────
@@ -553,13 +637,14 @@ pub(super) fn composite_image(
 }
 
 /// Crops `base_rgba` to `crop_rect` and composites every `Mark::Image` in z-order.
+#[cfg(test)]
 pub(super) fn composite_all_images(
     base_rgba: &[u8],
     base_size: [u32; 2],
     crop_rect: [u32; 4],
     marks: &[Mark],
 ) -> Vec<u8> {
-    let mut out = marks::crop(base_rgba, base_size[0], crop_rect);
+    let mut out = super::marks::crop(base_rgba, base_size[0], crop_rect);
     let origin = [crop_rect[0] as f32, crop_rect[1] as f32];
     let dst_size = [crop_rect[2], crop_rect[3]];
     for mark in marks {

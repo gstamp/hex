@@ -6,7 +6,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
-use crate::log::scrawl_log;
 use crate::model::{
     CaptureMode, InteractionEvent, RgbaFrame, SCALE, Stroke, TargetFrame, TargetInfo,
 };
@@ -14,7 +13,11 @@ use crate::model::{
 #[path = "capture/candidates.rs"]
 mod candidates;
 mod finish;
+mod host;
 pub use candidates::CandidateBuffer;
+pub use host::{ChannelHost, Host, OwnWindows};
+#[cfg(target_os = "macos")]
+pub mod hud_camera;
 #[cfg(target_os = "macos")]
 #[path = "capture/macos_recording.rs"]
 mod macos_recording;
@@ -184,51 +187,6 @@ pub enum Event {
     },
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct OwnWindows {
-    /// Window IDs excluded from ScreenCaptureKit / Windows.Graphics.Capture recordings.
-    pub excluded: Vec<u32>,
-    /// Click-through window IDs (such as the ink overlay) ignored when checking whether a click
-    /// landed on the host's own UI.
-    pub passthrough: Vec<u32>,
-    /// Set, the recording shows the host's own windows.
-    pub recorded: Arc<AtomicBool>,
-}
-
-/// What the host provides. Every method has a default except `emit`; `emit` and `log` must return
-/// without blocking.
-pub trait Host: Send + Sync + 'static {
-    fn emit(&self, event: Event);
-    fn log(&self, line: &str) {
-        scrawl_log(line);
-    }
-    fn metric(&self, name: &str, ms: f64) {
-        crate::log::record_metric(name, ms);
-    }
-    fn clipboard(&self) -> Option<&dyn crate::handoff::Clipboard> {
-        None
-    }
-    fn own_windows(&self) -> OwnWindows {
-        OwnWindows::default()
-    }
-}
-
-pub struct ChannelHost {
-    sender: flume::Sender<Event>,
-}
-
-impl ChannelHost {
-    pub fn new(sender: flume::Sender<Event>) -> Self {
-        Self { sender }
-    }
-}
-
-impl Host for ChannelHost {
-    fn emit(&self, event: Event) {
-        let _ = self.sender.try_send(event);
-    }
-}
-
 pub trait ConfigSource: Send + Sync {
     fn engine_config(&self) -> Result<crate::handoff::EngineConfig>;
 }
@@ -278,7 +236,7 @@ pub struct RouteContext {
     pub app_pid: Option<i32>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Finished {
     pub dir: PathBuf,
     pub bundle: crate::model::ScrawlBundle,
@@ -288,6 +246,11 @@ pub struct Finished {
     pub route_hint: RouteContext,
     pub gaps: usize,
     pub missing_transcript: Option<String>,
+    /// The clip's transcript is still being transcribed in the background:
+    /// `words` is 0 and `missing_transcript` is `None` until it lands.
+    pub transcript_pending: bool,
+    /// The clip's transcription still running after its manifest was published.
+    pub deferred_transcript: Option<crate::pipeline::DeferredTranscript>,
 }
 
 #[cfg_attr(target_os = "linux", allow(dead_code))]
@@ -393,6 +356,9 @@ pub(crate) struct Sampler {
     pub portal_token: PortalToken,
     #[cfg_attr(any(target_os = "windows", target_os = "linux"), allow(dead_code))]
     pub excluded_window_ids: Arc<Mutex<Vec<u32>>>,
+    /// Excluded even when `own_windows_recorded` shows Hex's overlays.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub always_excluded: Arc<Mutex<Vec<u32>>>,
     #[cfg_attr(any(target_os = "windows", target_os = "linux"), allow(dead_code))]
     pub own_windows_recorded: Arc<AtomicBool>,
     pub started_at: Instant,
@@ -429,6 +395,7 @@ impl ScreenCaptureSession {
             video_output_path,
             excluded_window_ids,
             Arc::default(),
+            Arc::default(),
             CANDIDATE_BUDGET_BYTES,
             MovieQuality::Compact,
             PortalToken::None,
@@ -442,6 +409,7 @@ impl ScreenCaptureSession {
         target: TargetInfo,
         video_output_path: Option<PathBuf>,
         excluded_window_ids: Arc<Mutex<Vec<u32>>>,
+        always_excluded: Arc<Mutex<Vec<u32>>>,
         own_windows_recorded: Arc<AtomicBool>,
         budget_bytes: usize,
         movie_quality: MovieQuality,
@@ -478,6 +446,7 @@ impl ScreenCaptureSession {
                     movie_quality,
                     portal_token,
                     excluded_window_ids,
+                    always_excluded,
                     own_windows_recorded,
                     started_at,
                     #[cfg(target_os = "macos")]
@@ -1048,9 +1017,8 @@ impl SharedCaptureTelemetry {
     }
 
     pub fn finish_active_laser(&self, _ax_point: Option<(f64, f64)>) {
-        if let Some(mut laser) = unpoison(&self.active_laser).take()
-            && !laser.pts.is_empty()
-        {
+        let laser = unpoison(&self.active_laser).take();
+        if let Some(mut laser) = laser.filter(|laser| !laser.pts.is_empty()) {
             if let Some(last) = laser.pts.as_chunks::<3>().0.last() {
                 let lx = last[0] as f32 / SCALE as f32;
                 let ly = last[1] as f32 / SCALE as f32;
@@ -1072,9 +1040,8 @@ impl SharedCaptureTelemetry {
         *unpoison(&self.drag_start) = None;
         *unpoison(&self.shift_press) = None;
         self.finish_active_laser(None);
-        if let Some(ink) = unpoison(&self.live_ink).take()
-            && is_real_ink(&ink)
-        {
+        let ink = unpoison(&self.live_ink).take();
+        if let Some(ink) = ink.filter(is_real_ink) {
             unpoison(&self.strokes).push(ink);
         }
         let events = std::mem::take(&mut *unpoison(&self.events));
@@ -1217,11 +1184,14 @@ impl SharedCaptureTelemetry {
     }
 
     pub fn ink_snapshot(&self) -> InkSnapshot {
+        let strokes = unpoison(&self.strokes).clone();
+        let live = unpoison(&self.live_ink).clone();
+        let laser = unpoison(&self.active_laser).clone();
         InkSnapshot {
             target: *unpoison(&self.target_frame),
-            strokes: unpoison(&self.strokes).clone(),
-            live: unpoison(&self.live_ink).clone(),
-            laser: unpoison(&self.active_laser).clone(),
+            strokes,
+            live,
+            laser,
             glow: self.start_glow.load(Ordering::Acquire),
         }
     }
@@ -1315,9 +1285,8 @@ fn track_shift_ink_at(
         }
     } else if !pure_shift && prev_shift_ink {
         telemetry.shift_held.store(false, Ordering::Release);
-        if let Some(stroke) = unpoison(&telemetry.live_ink).take()
-            && is_real_ink(&stroke)
-        {
+        let stroke = unpoison(&telemetry.live_ink).take();
+        if let Some(stroke) = stroke.filter(is_real_ink) {
             unpoison(&telemetry.strokes).push(stroke);
             let _ = telemetry.ui_sender.try_send(Event::RequestSnapshot);
         }
@@ -1711,6 +1680,7 @@ impl Engine {
                     target.clone(),
                     Some(video_path),
                     Arc::clone(&telemetry.excluded_window_ids),
+                    Arc::clone(&own.always_excluded),
                     Arc::clone(&own.recorded),
                     engine_cfg.candidate_budget_bytes(),
                     req.movie,
@@ -2263,6 +2233,7 @@ mod tests {
             None,
             Arc::default(),
             Arc::default(),
+            Arc::default(),
             1 << 20,
             MovieQuality::Compact,
             PortalToken::None,
@@ -2757,5 +2728,43 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn ending_a_stroke_releases_live_ink_before_it_waits_on_strokes() {
+        let telemetry = session(800.0, 600.0);
+        telemetry.track_ink_at(0, (100.0, 100.0), true);
+        telemetry.track_ink_at(16, (200.0, 160.0), true);
+        telemetry.track_ink_at(32, (300.0, 220.0), true);
+        assert!(
+            unpoison(&telemetry.live_ink)
+                .as_ref()
+                .is_some_and(is_real_ink)
+        );
+
+        // Hold `strokes` as the overlay does while it snapshots; the input
+        // thread ending the stroke must free `live_ink` before waiting.
+        let strokes = unpoison(&telemetry.strokes);
+        let input = Arc::clone(&telemetry);
+        let ender = thread::spawn(move || input.track_ink_at(48, (300.0, 220.0), false));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let freed = loop {
+            if let Ok(live) = telemetry.live_ink.try_lock()
+                && live.is_none()
+            {
+                break true;
+            }
+            if Instant::now() > deadline {
+                break false;
+            }
+            thread::yield_now();
+        };
+        drop(strokes);
+        ender.join().unwrap();
+        assert!(
+            freed,
+            "ending a stroke held live_ink while waiting on strokes"
+        );
+        assert_eq!(unpoison(&telemetry.strokes).len(), 1);
     }
 }

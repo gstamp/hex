@@ -11,6 +11,7 @@ use color_eyre::eyre::eyre;
 use super::{HostState, ServiceView};
 use crate::app_settings::{AppSettings, HotkeyBinding};
 use crate::desktop::i18n::tr;
+use crate::desktop::login_item::LoginItemStatus;
 use crate::linux::app::HostHandle;
 pub(super) use crate::linux::app::{HostRequest as Request, ShortcutTarget};
 use crate::linux::input::LinuxHotkey;
@@ -220,18 +221,29 @@ pub(super) fn focused_application_known() -> bool {
 }
 
 /// The XDG autostart entry is the source of truth, never `settings.json`.
-pub(super) fn launch_at_login() -> Option<Result<bool, String>> {
-    Some(crate::linux::login_item::is_enabled().map_err(|error| format!("{error:#}")))
+pub(super) fn launch_at_login() -> Option<Result<LoginItemStatus, String>> {
+    Some(
+        crate::linux::login_item::is_enabled()
+            .map(|enabled| {
+                if enabled {
+                    LoginItemStatus::Enabled
+                } else {
+                    LoginItemStatus::Disabled
+                }
+            })
+            .map_err(|error| format!("{error:#}")),
+    )
 }
 
-pub(super) fn set_launch_at_login(enabled: bool) -> Result<bool, String> {
+pub(super) fn set_launch_at_login(enabled: bool) -> Result<LoginItemStatus, String> {
     crate::linux::login_item::set_enabled(enabled).map_err(|error| format!("{error:#}"))?;
-    crate::linux::login_item::is_enabled().map_err(|error| format!("{error:#}"))
+    let enabled = crate::linux::login_item::is_enabled().map_err(|error| format!("{error:#}"))?;
+    Ok(if enabled {
+        LoginItemStatus::Enabled
+    } else {
+        LoginItemStatus::Disabled
+    })
 }
-
-/// Room kept around the window on a small screen, in logical pixels: a
-/// panel or bar and the window manager's gaps.
-const SCREEN_MARGIN: (f32, f32) = (40.0, 64.0);
 
 /// How long the window's request thread waits for the event loop to size the
 /// window before it opens it anyway.
@@ -246,8 +258,8 @@ pub(super) fn fit_before_open(window: &rune::AppHandle<super::Ui>) {
         return;
     }
     let (sent, fitted) = std::sync::mpsc::channel();
-    window.update(move |_, tx| {
-        if let Some(size) = opening_size(&rune::displays()) {
+    window.update(move |ui, tx| {
+        if let Some(size) = ui.window_scale.size_before_open(&rune::displays()) {
             tx.resize_window_instant(size);
         }
         let _ = sent.send(());
@@ -265,28 +277,9 @@ pub(super) fn fit_before_open(window: &rune::AppHandle<super::Ui>) {
     let _ = turned.recv_timeout(FIT_WAIT);
 }
 
-/// The window's opening size when the smallest screen can't fit the usual
-/// one: as large as fits, never under the window's least size. `None` keeps
-/// the size it has.
+#[cfg(test)]
 fn opening_size(displays: &[rune::Display]) -> Option<(f32, f32)> {
-    let (width, height) = displays
-        .iter()
-        .filter(|display| display.scale.is_finite() && display.scale > 0.0)
-        .map(|display| {
-            let logical = |pixels: u32| (f64::from(pixels) / display.scale).round() as f32;
-            (logical(display.size.0), logical(display.size.1))
-        })
-        .filter(|&(width, height)| width > 0.0 && height > 0.0)
-        .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1)))?;
-    let room = (width - SCREEN_MARGIN.0, height - SCREEN_MARGIN.1);
-    let (want, least) = (super::WINDOW_SIZE, super::MIN_WINDOW_SIZE);
-    if want.0 <= room.0 && want.1 <= room.1 {
-        return None;
-    }
-    Some((
-        want.0.min(room.0).max(least.0),
-        want.1.min(room.1).max(least.1),
-    ))
+    super::window_lifecycle::scaled_window_size(displays, 1.0)
 }
 
 #[cfg(test)]

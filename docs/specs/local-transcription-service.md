@@ -122,6 +122,7 @@ GET  /capabilities
 GET  /models
 POST /models/{id}/prepare     SSE preparation progress, then ok or error
 POST /transcriptions          audio/wav body, final transcript response
+POST /processing              JSON text body, Global mode's processed text
 ```
 
 `POST /transcriptions` requires a `model` query parameter. Preparation and
@@ -147,6 +148,18 @@ a time across the local API, so while another holds it the answer is `429
 queue-full`; all three are decided before the audio body is read.
 `GET /capabilities` always includes `outputProcessing`, true only when a
 processor is installed and the lab is on.
+
+`POST /processing?process=global` applies the same processing to a text the
+client already has, for example a transcript from another speech engine. The
+body is `application/json` `{"text": "…"}` (at most 256 KiB); the optional
+`language` query parameter defaults to `en` like `/transcriptions`, and steers
+the language-specific steps (for example English casing). The answer is
+`{"text": "…", "processed": "…"}`, where `processed` matches what
+`/transcriptions?process=global` returns for the same raw transcript and
+language. `process` is required here; a missing, unknown, or repeated value,
+a malformed `language`, or a body that is not exactly that JSON answers `400
+invalid-request`. The lab, processor, and one-at-a-time gates are the same as
+above and are decided before the body is read.
 
 `POST /transcriptions` also accepts an optional `timestamps` query parameter:
 `none`, `segment`, or `word` (Labs › Timestamps in API transcripts, off by
@@ -323,7 +336,13 @@ chunks. ggml keeps the Metal weights resident for three minutes after a run;
 then macOS may compress or swap them, and the next transcription pays to
 restore them. A host that records its own audio can prepare when recording
 starts, so the restore happens while it records rather than after. The
-prewarm is skipped when the model ran in the last minute. When the app's
+prewarm is skipped when the model ran in the last minute, or in the last 4
+seconds on a discrete GPU, which can power itself down after about 8 idle
+seconds (NVIDIA Runtime D3 on hybrid laptops) and takes about 2 seconds to
+resume (#4045). A dictation re-sends its prewarm every 2 seconds while it
+records, so on a discrete GPU the model runs at least every 6 seconds however
+long the recording is, and the GPU is awake at release; elsewhere the repeats
+are skipped, and an open live stream ignores them. When the app's
 dictation model is the one requested, preparation uses it and never loads a
 second copy; if dictation is recording or transcribing, the model is already
 warm and preparation succeeds at once.

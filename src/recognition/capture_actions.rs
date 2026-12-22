@@ -37,9 +37,11 @@ pub(super) fn handle_hotkey_action(
 ) -> Result<bool> {
     match action {
         HotkeyAction::Start => {
+            let ocr = crate::dictation::ocr_capture::OcrCapture::start_for_capture();
             if !start_with_hud(indicator, || dictation.start(action_at))? {
                 return Ok(false);
             }
+            worker.begin_hotkey(ocr);
             // This capture remembers the press it started from. The latch
             // clears once the stream is back, but this capture still owes
             // the tone its cold press deferred.
@@ -71,7 +73,7 @@ pub(super) fn handle_hotkey_action(
             events.dictation(DictationPhase::Started, "")?;
             emit_state(events, true, device)
         }
-        HotkeyAction::Finish => {
+        HotkeyAction::Finish | HotkeyAction::FinishNow => {
             // The capture's own page, or none rather than the last
             // dictation's.
             let context = context.finish(events)?;
@@ -87,10 +89,18 @@ pub(super) fn handle_hotkey_action(
                 print,
                 raw,
                 None,
+                // Labs › Stop immediately in Toggle mode: Toggle's stopping
+                // press keeps no release tail.
+                if action == HotkeyAction::FinishNow {
+                    FinishTail::Immediate
+                } else {
+                    FinishTail::After(POST_RELEASE_TAIL)
+                },
             )
             .map(drop)
         }
         HotkeyAction::Discard(_) | HotkeyAction::Cancel | HotkeyAction::CancelShortcut => {
+            worker.cancel_hotkey();
             context.cancel();
             feedback::retract_start();
             #[cfg(hex_capture)]
@@ -165,6 +175,7 @@ pub(super) fn finish_hotkey_dictation(
     print: Option<PrintReply>,
     raw: bool,
     stop_phrase: Option<String>,
+    tail: FinishTail,
 ) -> Result<FinishResult> {
     if dictation.become_intentional(action_at)? && pressed_cold {
         feedback::play(Tone::DictationStart);
@@ -182,7 +193,7 @@ pub(super) fn finish_hotkey_dictation(
         None => finish_dictation(
             dictation,
             action_at,
-            POST_RELEASE_TAIL,
+            tail,
             worker,
             if raw {
                 TranscriptionTarget::RawPaste
@@ -195,16 +206,20 @@ pub(super) fn finish_hotkey_dictation(
             indicator,
             stop_phrase,
         )?,
-        Some(print) => finish_dictation_with(
-            dictation,
-            action_at,
-            POST_RELEASE_TAIL,
-            // Narration lands on its screenshot either way, never pasted.
-            |clip, _| worker.transcribe_printed(clip, print, raw, context.clone(), stop_phrase),
-            device,
-            events,
-            indicator,
-        )?,
+        Some(print) => {
+            let retain_diagnostics = !print.is_translation();
+            finish_dictation_with(
+                dictation,
+                action_at,
+                tail,
+                retain_diagnostics,
+                // Narration lands on its screenshot either way, never pasted.
+                |clip, _| worker.transcribe_printed(clip, print, raw, context.clone(), stop_phrase),
+                device,
+                events,
+                indicator,
+            )?
+        }
     };
     if matches!(finished, FinishResult::Discarded) {
         feedback::retract_start();
@@ -398,6 +413,7 @@ pub(super) fn control_dictation(
             let raw = active.as_ref().is_some_and(|capture| capture.raw);
             let start_print = active.and_then(|capture| capture.print);
             let start_printed = start_print.is_some();
+            let translating = start_print.as_ref().is_some_and(PrintReply::is_translation);
             // A print-only recording answers its start command too: both it
             // and a printing stop hear the one transcript.
             let print = match (start_print, print) {
@@ -421,11 +437,16 @@ pub(super) fn control_dictation(
                 print,
                 raw,
                 None,
+                FinishTail::After(POST_RELEASE_TAIL),
             )?;
             match finished {
-                FinishResult::Discarded | FinishResult::Silent if printing => {
+                FinishResult::Discarded | FinishResult::Silent if printing && !translating => {
                     ControlReply::error("no-speech", "no speech was recorded; nothing to print")
                 }
+                finished if translating => finish_reply(
+                    Some(finished),
+                    "Finished recording; translating the transcript",
+                ),
                 finished if printing => finish_reply(
                     Some(finished),
                     "Finished recording; printing the transcript",

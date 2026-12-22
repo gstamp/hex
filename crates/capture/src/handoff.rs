@@ -185,22 +185,29 @@ pub fn copy_png_to_clipboard(png_bytes: &[u8]) -> Result<()> {
 
 #[cfg(target_os = "macos")]
 pub fn copy_file_to_clipboard(path: &Path) -> Result<()> {
+    objc2::rc::autoreleasepool(|_| {
+        copy_file_to_pasteboard(&objc2_app_kit::NSPasteboard::generalPasteboard(), path)
+    })
+}
+
+/// Write a file URL to the supplied pasteboard, replacing its contents.
+#[cfg(target_os = "macos")]
+pub fn copy_file_to_pasteboard(
+    pasteboard: &objc2_app_kit::NSPasteboard,
+    path: &Path,
+) -> Result<()> {
     use objc2::runtime::ProtocolObject;
-    use objc2_app_kit::NSPasteboard;
     use objc2_foundation::{NSArray, NSURL};
 
-    objc2::rc::autoreleasepool(|_| {
-        let url = NSURL::from_file_path(path)
-            .ok_or_else(|| anyhow::anyhow!("not a file path: {}", path.display()))?;
-        let pasteboard = NSPasteboard::generalPasteboard();
-        pasteboard.clearContents();
-        let objects = NSArray::from_retained_slice(&[ProtocolObject::from_retained(url)]);
-        ensure!(
-            pasteboard.writeObjects(&objects),
-            "Could not put the file on the clipboard"
-        );
-        Ok(())
-    })
+    let url = NSURL::from_file_path(path)
+        .ok_or_else(|| anyhow::anyhow!("not a file path: {}", path.display()))?;
+    pasteboard.clearContents();
+    let objects = NSArray::from_retained_slice(&[ProtocolObject::from_retained(url)]);
+    ensure!(
+        pasteboard.writeObjects(&objects),
+        "Could not put the file on the clipboard"
+    );
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
@@ -652,6 +659,16 @@ pub fn extract_frames_range(
             .join("zoom")
             .join(format!("range-{from_ms}-{to_ms}"));
         if let Some(ffmpeg) = on_path("ffmpeg") {
+            // Requests use the capture clock; the movie may start later.
+            // A plain `-ss` drops the frame already on screen at `movie_from`, and `fps`'s
+            // default rounding picks later frames. Seeking to the keyframe before keeps that
+            // frame (at a negative time), and a grid starting at 0 that rounds up emits the
+            // frame covering each sample time.
+            let movie_from = from_ms.saturating_sub(offset_ms);
+            let movie_to = to_ms.saturating_sub(offset_ms);
+            if movie_to <= movie_from {
+                return existing_keyframes(&directory, from_ms, to_ms, fps);
+            }
             fs::create_dir_all(&output_dir)?;
             for entry in fs::read_dir(&output_dir)? {
                 let entry = entry?;
@@ -672,16 +689,17 @@ pub fn extract_frames_range(
                     "error",
                     "-nostdin",
                     "-y",
+                    "-noaccurate_seek",
                     "-ss",
                 ])
-                .arg(format!("{:.3}", from_ms as f64 / 1_000.0))
+                .arg(format!("{:.3}", movie_from as f64 / 1_000.0))
                 .args(["-threads", "1", "-filter_threads", "1"])
                 .arg("-i")
                 .arg(&video)
                 .arg("-t")
-                .arg(format!("{:.3}", (to_ms - from_ms) as f64 / 1_000.0))
+                .arg(format!("{:.3}", (movie_to - movie_from) as f64 / 1_000.0))
                 .arg("-vf")
-                .arg(format!("fps={fps}"))
+                .arg(format!("fps={fps}:start_time=0:round=up"))
                 .args(["-threads", "1"])
                 .arg(output_dir.join("frame-%03d.png"))
                 .output()
@@ -963,6 +981,48 @@ mod tests {
         );
         assert!(extract_frames_range(&path, 5_000, 2_000, 4).is_err());
         assert!(extract_frames_range(&path, 0, 2_000, 0).is_err());
+    }
+
+    #[test]
+    fn ffmpeg_frames_seek_from_the_movie_start() {
+        if on_path("ffmpeg").is_none() {
+            return;
+        }
+        let fixture = Fixture::new();
+        let (_, mut bundle) = load_bundle(&fixture.bundle("late", 1)).unwrap();
+        let dir = fixture.0.join("late.hexannotation");
+        fs::create_dir(&dir).unwrap();
+        let movie = include_bytes!("../../../tests/fixtures/media/rgbw.mp4");
+        fs::write(dir.join("recording.mp4"), movie).unwrap();
+        bundle.video = Some("recording.mp4".into());
+        bundle.video_offset_ms = 500;
+        bundle.duration_ms = 1_500;
+        bundle.keyframes.clear();
+        scrawl_router::bundle::publish(&dir, &bundle).unwrap();
+
+        // rgbw.mp4 shows red, green, blue, white for 250 ms each.
+        let colors = |from, to| {
+            extract_frames_range(&dir, from, to, 4)
+                .unwrap()
+                .iter()
+                .map(|path| {
+                    let png = fs::read(path).unwrap();
+                    let frame = crate::render::decode_png(std::io::Cursor::new(png)).unwrap();
+                    [0usize, 1, 2].map(|channel| frame.rgba[channel] > 128)
+                })
+                .collect::<Vec<_>>()
+        };
+        let red = [true, false, false];
+        let green = [false, true, false];
+        let blue = [false, false, true];
+        let white = [true, true, true];
+        assert_eq!(colors(500, 1_000), [red, green]);
+        assert_eq!(colors(1_000, 1_500), [blue, white]);
+        assert_eq!(colors(250, 750), [red]);
+        assert!(colors(0, 500).is_empty());
+        // The frame on screen at the start of a range is kept, even mid-frame.
+        assert_eq!(colors(625, 1_375), [red, green, blue]);
+        assert_eq!(colors(1_300, 1_500), [white]);
     }
 
     #[test]

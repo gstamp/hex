@@ -49,6 +49,7 @@ hex
 │   ├── stop                       Stop & Transcribe; unchanged once it is stopping
 │   ├── copy-last                  copy the last meeting transcript to the clipboard
 │   ├── delete <id>                move a finished meeting's Markdown and recording to the Trash
+│   ├── import <file> [--title T] [--started-at TIME]  Labs (macOS): import an audio file as a meeting (below)
 │   ├── tags list|add|remove        Labs › Meeting tags: edits the meeting on disk (docs/transcript-cli.md)
 │   └── list | show | search       read-only (docs/transcript-cli.md)
 ├── settings
@@ -58,7 +59,7 @@ hex
 │   └── apply <file|->              a JSON object of key: value, all or none
 ├── model
 │   ├── list                       every model, its languages and size, installed or not
-│   ├── use <id> [--language L]    installed models only; never downloads or repairs
+│   ├── use <id> [--language L]    installed models only; never downloads or repairs (L may be en,es: Auto among those, Labs)
 │   ├── switch <id> [--language L] switch to an installed model, or download it first
 │   ├── install [id] [--language L] download, then switch to it (default: the selected model)
 │   ├── cancel                     stop a download or load in progress
@@ -86,7 +87,7 @@ hex
 │   ├── send <capture> [--to <session>] [--always]  send it to an OpenCode session
 │   ├── route <capture> [--ask-jev]  what routing sees and decides; sends nothing
 │   └── inspect|zoom|frames|skill  Labs: read a capture for a coding agent (off by default)
-├── screenshot [--pick]           Labs (macOS): shoot the display under the pointer and print the PNG's path; --pick opens the ⌘⇧4 picker
+├── screenshot [--pick]           Labs (macOS): capture the display under the pointer using After capture actions; print the saved path or confirm capture if no file was exported. --pick opens the picker, where the timer can be armed for one shot
 ├── labs [on|off <feature>]       list Labs features or turn one on/off; edits settings.json
 │   └── link <feature>             macOS: print hex://labs/<feature>, the link that opens Hex's Labs page on that lab's group
 ├── check-for-updates              check for an update now
@@ -147,6 +148,16 @@ transcript as heard, skipping the Output pane's steps, as the Dictate without
 processing shortcut (`raw_dictation_hotkey`) does. History keeps it as `raw`,
 and Paste Last pastes it. `--raw` with `stop` is a usage error
 (exit 2); `stop --print` of a raw dictation prints the transcript as heard.
+
+On macOS 26 or later, dev builds only: `hex labs on translate` enables
+**Translate**. Assign its hold shortcut in Hex and choose a target language.
+Download both languages under System Settings → General → Language &
+Region → Translation Languages.
+Hold the shortcut to speak and release to see the original and translation.
+Hex uses the dictation model's language, or identifies it from the transcript
+when set to Auto. Escape dismisses the result and stops speech. Only Copy
+changes the clipboard. Translations stay out of History and Paste Last, and
+`dictation stop --print` cannot read them.
 
 `dictation start --mic <name>` and `toggle --mic <name>` (macOS, Labs › Pick
 the microphone from the CLI, off by default: `hex labs on dictation-mic`)
@@ -232,7 +243,9 @@ it, then the piece is tried again. Otherwise the command answers
 `model-unavailable` and names `hex model install`.
 
 The service skips silence (a piece the speech detector hears nothing in, once
-it is installed), and only a file with no speech at all answers `no-speech`
+it is installed, unless a second of it rises clearly over a steady background
+noise such as a fan; a stock phrase like "Thank you." decoded from such a piece
+is dropped), and only a file with no speech at all answers `no-speech`
 (exit 4). stdout carries only the transcript or the `--json` reply (the same
 `transcript` status `dictation stop --print` uses); a progress line goes to
 stderr only when it is a terminal. Ctrl-C ends the command and its service,
@@ -261,7 +274,9 @@ the first 16 hex digits of its SHA-256, and every model command takes it. One
 that is missing or changed answers `model-unavailable` with the reason.
 An import offers the languages its `general.languages` declares (`nb` is
 Norwegian Bokmål); a Parakeet whose header carries a language prompt
-(`stt.parakeet.prompt.dictionary.locales`) is given the selected language.
+(`stt.parakeet.prompt.dictionary.locales`) or a GigaAM whose header carries a
+language table (`stt.gigaam.language.codes`, GigaAM Multilingual) is given the
+selected language.
 Importing the same file again rereads what its header declares.
 `model list` also looks in the Hugging Face cache and says where each model
 comes from (`download`, `hex`, `imported`, or `found: owner/name@abcdef1`); a
@@ -285,6 +300,16 @@ without them.
 downloads or repairs one (`model install` does). It keeps that model's own
 remembered language, as the menu bar does; `--language`
 overrides only the language, and must be one the model supports.
+With Labs › Only my languages on, `--language` also takes a comma list such
+as `en,es`: the model is set to Auto and `labs.auto_languages` to that list, so
+a dictation is transcribed only in those languages. Every listed language must
+be one the model supports, and the model's Auto must be one the lab can limit
+(Whisper, Qwen3-ASR, and Cohere Transcribe 2 pick among the languages;
+Parakeet v3, its kin, Nemotron 3.5, and Granite block alphabets none of them
+use);
+otherwise it answers `invalid-value`, and with the lab off `disabled`. The
+list is shared by every model, and `hex settings set labs.auto_languages
+en,es` (or a JSON list; `[]` clears it) sets it alone.
 
 `model switch` asks the running Hex to swap the dictation model and
 language with the other choice Labs › Model switch shortcut saved
@@ -379,7 +404,8 @@ prints `annotation.json` (or legacy `scrawl.json`) pretty, or with `--marks` the
 [--span secs] [--frames N] [--full] [--json]` writes a dense sheet of frames around
 that moment into `<bundle>/zoom/` and prints its path, `0:09.500 → 0:11.500,
 12 frames: #1 0:09.500, …`, and `Said: “…”` when anything was said over the
-window; for a mark it prints the mark's line first. `frames [<capture>]
+window; for a mark it prints the mark's line first. `--frames 1` shows the moment itself
+(a mark's start) rather than the window's start. `frames [<capture>]
 --from <M:SS|secs> --to <M:SS|secs> [--fps 4] [--json]` writes one PNG per frame into
 `<bundle>/zoom/range-*/`, clamped to the recording's length and at most 240
 frames a call, and prints each path. With `--json`, `zoom` prints one object
@@ -453,6 +479,29 @@ the model doesn't take (`invalid-value`) or a model that isn't installed
 (`not-installed`), and, for restore, when nothing was replaced
 (`no-previous-transcript`). There is no model override: another model would
 need a second copy in memory beside dictation's.
+
+`meetings import <file> [--title T] [--started-at TIME]` (Labs › Import audio
+from the command line, `labs.meeting_import_cli`, macOS) hands a WAV, M4A,
+MP3, AIFF, or CAF file to the running Hex, which imports it exactly as
+Meetings › Import audio… does: decoded, transcribed on the selected speech
+model, then summarized and exported to Markdown like any meeting. The CLI
+sends the file's full path, so a relative path works from any folder.
+`--title` names the meeting instead of the file's name, on one line with its
+whitespace collapsed as a rename's is, and notes never rename it. `--started-at` places it in the meetings list, in any form
+`hex meetings list --since` reads (`2026-12-17T09:30` is local time); without
+it the file's creation time (or, where the filesystem keeps none, its last
+change) is used, never later than now. Retention counts from the import, so an old recording never
+expires the moment it arrives. It answers once the import is under way, with
+the new meeting's id in `"id"` (`--json`) for `hex meetings show <id>`; the
+Meetings pane shows any later failure, as for the button. It is refused, with
+exit 1 and nothing imported, when the lab is off (`disabled`), when Meetings
+is off (`feature-off`), while a meeting records or transcribes or another
+import runs (`busy`), when the selected speech model isn't installed
+(`not-installed`), for a missing file (`not-found`), and for an unsupported
+file or a start time in the future (`invalid-value`). Only one import runs at
+a time, so a second command sent while one runs answers `busy` at once. A
+symlink keeps its own name, which titles the meeting, and its extension.
+Linux and Windows answer `unsupported`.
 
 ## `hex dev call-window` (dev builds, macOS)
 
@@ -603,6 +652,7 @@ paste-last
 typed-text
 meeting-record {title?} | meeting-stop {id?} | meeting-copy-last | meeting-delete {id}
 meeting-retranscribe {id, language?} | meeting-retranscribe-cancel {id} | meeting-restore-transcript {id}
+meeting-import {path, title?, started_at_ms?}     path absolute; macOS
 settings-get {key?} | settings-set {key, value} | settings-apply {values}
 model-list | model-use {model, language?} | model-switch {model, language?} | model-install {model, language?} | model-cancel
 window-show {pane?} | window-hide | screenshot {action?}
@@ -866,7 +916,7 @@ support this lab.
   excluded calendars) take the JSON value the file stores.
 - `ui_language` takes `en`, `pl`, `zh` (Simplified Chinese), `zh-Hant`
   (Traditional Chinese), `ja`, `de`, `es`, `uk`, `pt`, `fr`, `ru`, `hu`,
-  `tr`, or `none` (follow the system language), the same languages Settings offers.
+  `tr`, `it`, or `none` (follow the system language), the same languages Settings offers.
   Following the system, a Chinese locale with the Hant script or the TW, HK,
   or MO region shows Traditional Chinese; other Chinese locales show
   Simplified.
@@ -887,6 +937,80 @@ support this lab.
   recordings, Hex's captures included, show its overlays). Capture shortcuts
   require a non-modifier key and must not collide with active dictation or
   Paste Last bindings.
+- Screenshots exposes `screenshots.*` keys (stills on macOS; the grouped
+  options and new still behavior are dev-build features). In macOS dev
+  builds the defaults use `control+option+command` plus a number:
+  1 for `screenshots.hotkey` (Open capture toolbar), 2 for
+  `screenshots.area_hotkey`, 3 for `screenshots.text_hotkey` (OCR),
+  4 for `screenshots.window_hotkey`, 5 for `screenshots.screen_hotkey`,
+  and 6 for `screenshots.history_hotkey`. In stable builds
+  `screenshots.hotkey` defaults to `command+shift+4`.
+  Other settings include `screenshots.folder`, `screenshots.format` (`png` or
+  `jpeg`), `screenshots.jpeg_quality`, `screenshots.freeze_screen`,
+  `screenshots.timer_seconds` (0, 2, 3, 5, or 10),
+  `screenshots.window_wallpaper`, `screenshots.window_padding`,
+  `screenshots.window_shadow`, `screenshots.image_1x`,
+  `screenshots.toolbar_position` (`top` (default), `bottom`, `center`, or
+  `none`), `screenshots.cursor_info`, and `screenshots.hide_desktop_icons`.
+  The area, window, full-screen and text shortcuts bypass the toolbar
+  without changing its saved position.
+- Screenshots' still outputs are `screenshots.save_file` (on by default),
+  `screenshots.copy_file` (on by default), `screenshots.quick_access` (on by
+  default), and `screenshots.destination` (`none` (default), `markup`, or
+  `pin`); at least one action must stay usable.
+  `screenshots.confirm_delete` (off by default) asks before moving a
+  quick-access card's file to Trash. `screenshots.stack_corner`
+  places quick-access cards at `bottom_left` (default), `bottom_right`,
+  `top_left`, or `top_right`. Its opt-in private history is
+  `screenshots.history_enabled` (off by default) with
+  `screenshots.history_days` (`1`, `3`, `7` (default), or `30`); it keeps
+  stills only and never deletes saved exports. `screenshots.copy_only` (off
+  by default) copies a still as image bytes only without a file,
+  quick-access card, or history.
+- Labs › Screen recording (`labs.screen_recording`, macOS, Windows and Linux,
+  off by default; `hex labs on screen-recording`) is independent of
+  `labs.screenshots` and `capture.enabled`. Its shortcut is
+  `screenshots.record_hotkey`: `control+option+command+7` by default in
+  macOS dev builds, `command+shift+5` in stable macOS builds, unbound
+  by default on Windows and Linux, and `none` clears it. Start and stop
+  from the Lab card or that shortcut. Recordings save to
+  `screenshots.folder` (default `<Pictures>/Hex` on macOS, Windows and
+  Linux). `screenshots.record_microphone` is `none` (None) or `default`
+  (Same as dictation), plus an input device's name on macOS.
+- On macOS, `screenshots.record_camera` selects the camera recordings use:
+  `default` (the system default camera, and the default) or a camera's
+  stable ID from the recording controls. It remembers only the selection
+  and never turns the camera on; the camera starts off for every recording.
+  `screenshots.record_camera_frame` chooses the camera overlay's shape:
+  `circle` (default), `square`, or `portrait`. Values are trimmed and
+  bounded, and `record_camera` refuses on/off words (`none`, `on`, `off`,
+  `true`, `false`) and control characters. Both keys work in stable and dev
+  builds.
+- On macOS with Screenshots and Screen recording enabled,
+  `screenshots.show_clicks` and `screenshots.show_shortcuts` control whether
+  the recording controls show the click and keyboard shortcut tiles. Both
+  default to `true`. Each effect starts off for every recording. Hiding a
+  tile turns its effect off; showing it again leaves the effect off.
+  The **Recording effects** switches apply to the current take. Turning an
+  effect off keeps its tile visible. Turning on an effect with a hidden
+  tile also saves the preference to show that tile.
+- On macOS, recording's dev-build outputs are `screenshots.record_save_file`
+  (on by default), `screenshots.record_copy_file` (off by default),
+  `screenshots.record_quick_access` (on by default), and
+  `screenshots.record_open_editor` (off by default), with at least one
+  enabled; encoding choices stay `screenshots.scale_to_1x`,
+  `screenshots.max_resolution`, `screenshots.frame_rate` (`30` or `60`),
+  `screenshots.record_codec` (`h264` or `hevc`), `screenshots.quality`
+  (`high`, `medium`, or `low`), `screenshots.export_size`,
+  `screenshots.record_kind`, and `screenshots.record_system_audio`.
+- On Windows and Linux, `screenshots.record_save_file` (on by default) is
+  required and saves the MP4 to `screenshots.folder`;
+  `screenshots.record_copy_file` (off by default, dev builds only) copies
+  the saved movie to the clipboard after saving. Hex embeds Same as
+  dictation audio as AAC when available, otherwise writes a matching `.wav`
+  beside the MP4. Quick-access cards are not offered there, and
+  `screenshots.record_open_editor`, the encoding choices above, and
+  `screenshots.record_system_audio` are macOS-only.
 - `meetings.retention` is `day`, `week`, `month`, `forever`, or `none` (the
   default: meetings recorded since the default began are kept 7 days, and
   older ones stay until you choose). Hex moves meetings that ended longer

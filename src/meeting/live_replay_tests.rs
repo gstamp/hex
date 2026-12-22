@@ -169,7 +169,7 @@ fn meeting_live_replay() {
         Box::new(move |model, samples| {
             model
                 .activate(&selection)
-                .and_then(|model| model.transcribe(samples))
+                .and_then(|model| model.transcribe_with_language(samples))
                 .map_err(|error| error.to_string())
         })
     };
@@ -360,6 +360,7 @@ fn meeting_live_replay() {
                         position: 0,
                         sample_rate: track.rate,
                         samples,
+                        resumed: false,
                     })
                     .unwrap();
             }
@@ -522,6 +523,6 @@ impl Pipeline {
 
     fn finish(self) -> (CaptureStats, Option<transcript::RollingOutcome>) {
         let stats = self.writer.join().unwrap().unwrap();
-        (stats, self.rolling.finish())
+        (stats, self.rolling.finish().map(|(outcome, _)| outcome))
     }
 }

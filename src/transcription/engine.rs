@@ -9,7 +9,10 @@
 
 use std::collections::VecDeque;
 mod held_model;
+mod idle;
 mod model_lease;
+#[cfg(not(target_os = "macos"))]
+mod ocr;
 pub(crate) mod pause_casing;
 mod pause_chunks;
 mod pause_seams;
@@ -56,8 +59,9 @@ fn model_id(model: &Model) -> Option<crate::transcription::models::Transcription
     }
 }
 
-/// Transcribes a complete 16 kHz clip offline on the engine thread.
-pub(crate) type Offline = Box<dyn FnOnce(&mut Model, Vec<f32>) -> Result<String, String> + Send>;
+/// Transcribes a complete 16 kHz clip offline, with any language the model heard.
+pub(crate) type Offline =
+    Box<dyn FnOnce(&mut Model, Vec<f32>) -> Result<crate::transcription::Heard, String> + Send>;
 
 /// Low-priority work on the model, such as a meeting chunk. It receives
 /// `None` instead of the model when dictation claimed the engine first.
@@ -84,8 +88,6 @@ const JOB_SECONDS_PER_AUDIO_SECOND: u32 = 8;
 /// How often a waiter whose job has not started checks whether the job ahead
 /// of it timed out, leaving the engine wedged.
 const QUEUE_POLL: Duration = Duration::from_millis(250);
-/// How often an idle engine looks again at Labs › Free memory when idle.
-const IDLE_RECHECK: Duration = Duration::from_secs(30);
 /// How long dropping the engine waits for its thread. A native run that cannot
 /// be aborted is left to finish on its own.
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(10);
@@ -181,7 +183,6 @@ pub(crate) enum Command {
     /// silence, so its weights are back on the device before the clip
     /// arrives (#3718). A parked model stays parked, and a model that ran
     /// recently skips it.
-    #[cfg(not(target_os = "macos"))]
     Prewarm,
     /// Work that needs the model itself, such as loading or switching it.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -281,6 +282,10 @@ enum Reply {
 pub struct Transcribed {
     pub model: Option<crate::transcription::models::TranscriptionModelId>,
     pub text: String,
+    /// The language every piece of the clip was heard in; none for a stream.
+    pub language: Option<String>,
+    /// The local OCR text that prompted this transcription, when one did.
+    pub ocr_prompt: Option<String>,
     pub source: Source,
     /// Time from the finish request to the final text.
     pub finish_ms: u64,
@@ -352,7 +357,6 @@ pub struct TranscriptionEngine {
     live_text: fn() -> bool,
     /// Whether a dictation's start warms an idle model; tests that read the
     /// commands leave it off.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
     prewarms: bool,
     held: Held,
     /// Whether the worker is running a dictation stream or finish.
@@ -585,7 +589,7 @@ impl TranscriptionEngine {
     }
 
     /// Sends [`Command::Prewarm`] as a running engine does.
-    #[cfg(all(test, not(target_os = "macos")))]
+    #[cfg(test)]
     pub(crate) fn with_prewarm(mut self) -> Self {
         self.prewarms = true;
         self
@@ -727,7 +731,7 @@ impl TranscriptionEngine {
                 let clip =
                     padded_whole_clip(clip, crate::labs::skip_pauses(), Some(model.model_id()));
                 model
-                    .transcribe(&clip)
+                    .transcribe_with_language(&clip)
                     .map_err(|error| format!("{error:#}"))
             }),
         )
@@ -832,7 +836,6 @@ impl TranscriptionEngine {
 
     /// Warms an idle loaded model before a dictation's audio reaches it; see
     /// [`Command::Prewarm`]. Commands sent after it run once it is done.
-    #[cfg(not(target_os = "macos"))]
     pub fn prewarm(&self) {
         if self.prewarms {
             let _ = self.commands.send(Command::Prewarm);
@@ -1227,7 +1230,6 @@ impl Worker {
                         }
                     }
                 }
-                #[cfg(not(target_os = "macos"))]
                 Command::Prewarm => {
                     if let Some(model) = self.slot.model_mut()
                         && let Err(error) = model.prewarm()
@@ -1282,56 +1284,6 @@ impl Worker {
             self.publish_slot();
             self.idle_since = Instant::now();
         }
-    }
-
-    /// The next command. With Labs › Free memory when idle on, it unloads
-    /// the model once nothing has used it for the chosen time and nothing
-    /// records (a dictation or a meeting); between commands no request runs.
-    fn wait(&mut self, commands: &Receiver<Command>) -> Option<Command> {
-        loop {
-            let Some(after) = crate::labs::unload_idle() else {
-                // Settings may turn it on meanwhile.
-                match commands.recv_timeout(IDLE_RECHECK) {
-                    Ok(command) => return Some(command),
-                    Err(RecvTimeoutError::Timeout) => {
-                        // An idle tick, so a toggle change while nothing
-                        // records reaches the model before a capture opens.
-                        if !recording() {
-                            self.refresh_stream();
-                        }
-                        continue;
-                    }
-                    Err(RecvTimeoutError::Disconnected) => return None,
-                }
-            };
-            let idle = self.idle_since.elapsed();
-            let wait = after
-                .saturating_sub(idle)
-                .clamp(Duration::from_millis(1), IDLE_RECHECK);
-            match commands.recv_timeout(wait) {
-                Ok(command) => return Some(command),
-                Err(RecvTimeoutError::Disconnected) => return None,
-                Err(RecvTimeoutError::Timeout) => {
-                    if !recording() {
-                        self.refresh_stream();
-                        if self.idle_since.elapsed() >= after {
-                            self.park();
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// Unloads a loaded GGUF model, freeing its memory, and keeps its
-    /// selection to reload. Apple Speech stays: it holds no model of Hex's.
-    fn park(&mut self) {
-        let Some(selection) = self.slot.park() else {
-            return;
-        };
-        tracing::info!(model = ?selection.model, "unloaded the idle speech model");
-        // The device goes with the model: `hex status` must not keep naming it.
-        self.publish_slot();
     }
 
     /// Adopts a changed Labs › Faster live text or env geometry while
@@ -1466,6 +1418,8 @@ impl Worker {
                     Ok(text) => job.finish(Ok(Transcribed {
                         model: model_id(model),
                         text,
+                        language: None,
+                        ocr_prompt: None,
                         source: Source::Stream,
                         finish_ms: started.elapsed().as_millis() as u64,
                     })),
@@ -1542,12 +1496,17 @@ impl Worker {
             job.finish(Err(reason));
             return;
         };
+        // Kept to check a stock phrase against: only a clip the detector
+        // heard nothing in loses one (#4284).
+        let audio = clip.clone();
         let result = crate::transcription::gguf_session::with_job_cancel(&job.cancel, || {
             offline(model, clip)
         })
-        .map(|text| Transcribed {
+        .map(|heard| Transcribed {
             model: model_id(model),
-            text: text.trim().to_string(),
+            text: keep_heard(&audio, heard.text.trim()),
+            language: heard.language,
+            ocr_prompt: heard.ocr_prompt,
             source,
             finish_ms: started.elapsed().as_millis() as u64,
         });
@@ -1557,9 +1516,43 @@ impl Worker {
     }
 }
 
+/// `text` decoded from the whole `clip`, or nothing when it is only a stock
+/// phrase from a clip kept by its level over steady noise alone, which the
+/// speech detector heard nothing in (#4284, #3573).
+fn keep_heard(clip: &[f32], text: &str) -> String {
+    let invented = crate::transcription::subtitle_credits::is_silence_phrase(text)
+        && !crate::transcription::noisy_speech::Hearing::of(
+            pause_chunks::detector_heard_nothing(clip),
+            clip,
+            crate::transcription::noisy_speech::CLIP,
+        )
+        .keeps(text);
+    if invented {
+        String::new()
+    } else {
+        text.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stock_phrase_from_a_clip_kept_over_steady_noise_is_dropped() {
+        use crate::transcription::pause_segmenter::tests::noise;
+        let mut seed = 19;
+        let mut clip = noise(1_000, -27.0, &mut seed);
+        clip.extend(noise(2_000, -22.0, &mut seed));
+        clip.extend(noise(1_000, -27.0, &mut seed));
+        {
+            let _detector = crate::transcription::speech_detector::override_for_test(Some(false));
+            assert_eq!(keep_heard(&clip, "Thank you."), "");
+            assert_eq!(keep_heard(&clip, "or the left"), "or the left");
+        }
+        let _detector = crate::transcription::speech_detector::override_for_test(Some(true));
+        assert_eq!(keep_heard(&clip, "Thank you."), "Thank you.");
+    }
 
     #[test]
     fn source_labels_distinguish_fallbacks() {
@@ -1603,7 +1596,7 @@ mod tests {
             .finish_with(
                 Some(finished),
                 vec![0.0; 7],
-                Box::new(|_, _| Ok(String::new())),
+                Box::new(|_, _| Ok(String::new().into())),
             )
             .unwrap();
         assert!(pending.stream_cancel.is_some());
@@ -1708,6 +1701,8 @@ mod tests {
         assert_eq!(fake.fed.len(), 8);
         job.finish(Ok(Transcribed {
             text: "streamed 8".into(),
+            language: None,
+            ocr_prompt: None,
             source: Source::Stream,
             finish_ms: 0,
             model: None,
@@ -2342,7 +2337,7 @@ mod tests {
             .finish_with(
                 Some(stream),
                 clip.clone(),
-                Box::new(|_, _| Ok(String::new())),
+                Box::new(|_, _| Ok(String::new().into())),
             )
             .unwrap();
         let mut queued = commands.try_iter().collect::<Vec<_>>();
@@ -2366,7 +2361,7 @@ mod tests {
             .finish_with(
                 Some(stream),
                 clip.clone(),
-                Box::new(|_, _| Ok(String::new())),
+                Box::new(|_, _| Ok(String::new().into())),
             )
             .unwrap();
         let mut queued = commands.try_iter().collect::<Vec<_>>();
@@ -2914,7 +2909,7 @@ mod tests {
     };
 
     fn silent() -> Offline {
-        Box::new(|_, _| Ok(String::new()))
+        Box::new(|_, _| Ok(String::new().into()))
     }
 
     /// Takes the next finish the test engine would have run.
@@ -2959,6 +2954,8 @@ mod tests {
             job.start();
             job.finish(Ok(Transcribed {
                 text: "late but fine".into(),
+                language: None,
+                ocr_prompt: None,
                 source: Source::Offline,
                 finish_ms: 0,
                 model: None,
@@ -3091,7 +3088,7 @@ mod tests {
         use super::*;
 
         fn offline_text(text: &'static str) -> Offline {
-            Box::new(move |_, clip| Ok(format!("  {text} {} ", clip.len())))
+            Box::new(move |_, clip| Ok(format!("  {text} {} ", clip.len()).into()))
         }
 
         #[test]
@@ -3383,7 +3380,11 @@ mod tests {
         let (engine, commands) = TranscriptionEngine::for_test_without_streaming();
         assert!(engine.begin().is_none());
         let pending = engine
-            .finish_with(None, vec![0.0; 7], Box::new(|_, _| Ok(String::new())))
+            .finish_with(
+                None,
+                vec![0.0; 7],
+                Box::new(|_, _| Ok(String::new().into())),
+            )
             .unwrap();
         assert!(pending.stream_cancel.is_none());
         assert!(matches!(
@@ -3419,7 +3420,11 @@ mod tests {
         );
         assert!(engine.begin().is_none());
         engine
-            .finish_with(None, vec![0.0; 7], Box::new(|_, _| Ok(String::new())))
+            .finish_with(
+                None,
+                vec![0.0; 7],
+                Box::new(|_, _| Ok(String::new().into())),
+            )
             .unwrap();
         assert!(matches!(
             commands.try_iter().collect::<Vec<_>>().as_slice(),

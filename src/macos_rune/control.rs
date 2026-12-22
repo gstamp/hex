@@ -186,6 +186,17 @@ impl Pump {
             ControlCommand::MeetingRestoreTranscript { id } => Some(control::meeting_again(
                 crate::meeting::retranscribe::Request::Restore(id),
             )),
+            ControlCommand::MeetingImport {
+                path,
+                title,
+                started_at_ms,
+            } => Some(
+                self.meeting_import(crate::meeting::import_request::ImportRequest {
+                    title,
+                    started_at_ms,
+                    ..crate::meeting::import_request::ImportRequest::file(path)
+                }),
+            ),
             ControlCommand::MeetingCopyLast => Some(
                 crate::meeting::latest_transcript_markdown()
                     .and_then(|markdown| {
@@ -217,10 +228,10 @@ impl Pump {
                 })))
             }
             ControlCommand::ModelUse { model, language } => {
-                let selection = match load().and_then(|settings| {
-                    control::model_selection(&settings, &model, language.as_deref())
+                let (selection, languages) = match load().and_then(|settings| {
+                    control::model_request(&settings, &model, language.as_deref())
                 }) {
-                    Ok(selection) => selection,
+                    Ok(request) => request,
                     Err(error) => return Some(error.into()),
                 };
                 let definition = crate::transcription::models::definition(selection.model);
@@ -237,15 +248,26 @@ impl Pump {
                         ),
                     ));
                 }
+                // `--language en,es`: the languages Auto picks among.
+                if let Some(list) = languages
+                    && let Err(error) = self.set_setting("labs.auto_languages", &list.join(","))
+                {
+                    return Some(error.into());
+                }
                 start_model_use(runtime, selection, reply)
             }
             ControlCommand::ModelInstall { model, language } => {
-                let selection = match load().and_then(|settings| {
-                    control::model_selection(&settings, &model, language.as_deref())
+                let (selection, languages) = match load().and_then(|settings| {
+                    control::model_request(&settings, &model, language.as_deref())
                 }) {
-                    Ok(selection) => selection,
+                    Ok(request) => request,
                     Err(error) => return Some(error.into()),
                 };
+                if let Some(list) = languages
+                    && let Err(error) = self.set_setting("labs.auto_languages", &list.join(","))
+                {
+                    return Some(error.into());
+                }
                 let definition = crate::transcription::models::definition(selection.model);
                 if crate::transcription::readiness::readiness(&definition, &selection.language)
                     .installed
@@ -408,6 +430,33 @@ impl Pump {
             deadline: Instant::now() + CONFIRM_WAIT,
         });
         None
+    }
+
+    /// `hex meetings import` (Labs › Import audio from the command line):
+    /// hands the file to the recorder, answering with the new meeting's id
+    /// once it is on its way. Meetings shows any later failure, as for
+    /// Import audio…. The one-import claim is taken here, before sending, so
+    /// a second command right behind this one answers `busy`; a refusal or
+    /// failed send drops it again.
+    fn meeting_import(
+        &self,
+        request: crate::meeting::import_request::ImportRequest,
+    ) -> ControlReply {
+        let (request, answer) = match control::meetings::plan_import(
+            &self.meeting_state,
+            control::meetings::ImportGates::current(),
+            request,
+            crate::desktop::events::now_ms(),
+            crate::meeting::import_request::ImportClaim::try_claim(),
+            control::meetings::meeting_exists,
+        ) {
+            Ok(planned) => planned,
+            Err(reply) => return reply,
+        };
+        match self.runtime.meeting(request) {
+            Ok(()) => answer,
+            Err(error) => ControlReply::error("unavailable", error),
+        }
     }
 
     /// Confirms waiting `meetings record|stop` commands from the
@@ -611,8 +660,8 @@ fn listener_command(
 }
 
 /// Answers `reply` from a thread; a dropped reply reads as `control-unavailable`.
-/// `hex screenshot`: the display under the pointer, saved and copied as
-/// the shortcut's shots are, or with `pick` the picker.
+/// `hex screenshot` uses the same output choices as the shortcut.
+/// With `pick`, open the picker instead.
 fn screenshot(pick: bool, reply: &SyncSender<ControlResponse>) -> Option<ControlReply> {
     #[cfg(hex_capture)]
     {
@@ -631,7 +680,10 @@ fn screenshot(pick: bool, reply: &SyncSender<ControlResponse>) -> Option<Control
         }
         background(reply, || {
             crate::screenshots::shoot_display()
-                .map(|path| ControlReply::done(path.display().to_string()))
+                .map(|path| match path {
+                    Some(path) => ControlReply::done(path.display().to_string()),
+                    None => ControlReply::done("Screenshot captured"),
+                })
                 .map_err(|error| ControlError::new("failed", format!("{error:#}")))
         });
         None

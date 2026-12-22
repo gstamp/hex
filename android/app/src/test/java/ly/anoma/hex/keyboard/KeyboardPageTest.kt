@@ -119,6 +119,18 @@ class KeyboardPageTest {
         assertEquals("*", LetterFeedback.letterSymbol('z', topRow = true)?.toString())
     }
 
+    @Test fun turkishDotlessIHoldsTheTopRowSymbolShiftedOrNot() {
+        // Türkçe Q draws ı where QWERTY draws i, and shift gives it I: both hold i's >, in Gboard's and
+        // SwiftKey's symbols alike. Row 2's dotted i is not on the top row and keeps none.
+        for (c in listOf('ı', 'I')) {
+            assertEquals(">", LetterFeedback.letterSymbol(c, topRow = true)?.toString())
+            assertEquals(">", LetterFeedback.swiftKeySymbol(c, topRow = true)?.toString())
+            assertEquals(">", LetterFeedback.holds(c, "tr", null, symbolsOnLetters = true, topRow = true).first())
+        }
+        assertNull(LetterFeedback.letterSymbol('i', topRow = false))
+        assertNull(LetterFeedback.letterSymbol('İ', topRow = false))
+    }
+
     @Test fun theHomeAndBottomRowsShowGboardsSymbols() {
         // Gboard's English QWERTY: the marks its ?123 page draws on the same rows.
         assertEquals(listOf("@", "#", "$", "_", "&", "-", "+", "(", ")"),
@@ -132,6 +144,15 @@ class KeyboardPageTest {
         assertEquals(listOf("$"), LetterFeedback.holds('d', "en", null, symbolsOnLetters = true))
     }
 
+    @Test fun spanishEnyeHoldsGboardsSlash() {
+        // Gboard's Español home row ends in ñ, which holds the / its ?123 page draws there.
+        assertEquals("/", LetterFeedback.letterSymbol('ñ')?.toString())
+        assertEquals("/", LetterFeedback.letterSymbol('Ñ')?.toString())
+        assertEquals(listOf("/") + LetterFeedback.options('ñ', "es"),
+            LetterFeedback.holds('ñ', "es", null, symbolsOnLetters = true))
+        assertEquals(LetterFeedback.options('ñ', "es"), LetterFeedback.holds('ñ', "es", null))
+    }
+
     /** Every symbol the letters page shows in a key's corner with both labs on, exactly as KeyPlaneView
      * resolves it: its digit, else its letter symbol. */
     private fun letterHints(shown: KeyboardPage): List<Char> = shown.lines.flatMapIndexed { row, line ->
@@ -143,7 +164,7 @@ class KeyboardPageTest {
     @Test fun noSymbolIsDrawnOnTwoLetterKeys() {
         // With both labs on, every letter key's corner is a symbol and no mark lands on two keys, on every
         // layout and for every currency d can hold: r's = is no longer j's too.
-        val currencies = listOf<Char?>(null) + listOf("GBP", "EUR", "JPY", "CNY", "INR", "PHP", "KRW", "RUB", "UAH")
+        val currencies = listOf<Char?>(null) + listOf("GBP", "EUR", "JPY", "CNY", "INR", "PHP", "KRW", "RUB", "UAH", "TRY")
             .map { LocalCurrency.symbol(it) }
         for (language in Spoken.entries) for (currency in currencies) {
             val shown = letterHints(page(numberRow = true, language = language).copy(currency = currency))

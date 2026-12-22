@@ -23,6 +23,7 @@ impl Feature {
             Self::UnloadIdle => "Free memory when idle",
             Self::KeepMicrophoneOpen => "Keep mic open after dictating",
             Self::KeepOnClipboard => "Keep dictation on clipboard",
+            Self::PasteDictationAudio => "Paste dictation audio",
             Self::CopyOnly => "Copy dictation only",
             Self::ReturnToApp => "Return to app",
             Self::SpokenFormatting => "Spoken formatting",
@@ -64,6 +65,7 @@ impl Feature {
             Self::GnomeAnnotate => "Annotate on GNOME",
             Self::AnnotatePointerScreen => "Record the screen under the pointer",
             Self::Screenshots => "Screenshots",
+            Self::ScreenRecording => "Screen recording",
             Self::AnnotateReplay => "Annotate last 15 seconds",
             Self::CapsLockDictation => "Caps Lock dictation",
             Self::OpenCodeInWsl => "OpenCode in WSL",
@@ -73,6 +75,7 @@ impl Feature {
             Self::MoreDictationShortcuts => "More dictation shortcuts",
             Self::PauseMenu => "Pause from menu bar",
             Self::CalendarMenu => "Upcoming meetings in menu bar",
+            Self::HideUnansweredInvites => "Hide unanswered invitations",
             Self::VoicePrompt => "Rewrite by voice",
             Self::CursorContext => "Rewrite reads nearby text",
             Self::CopyCaptureZip => "Copy a capture as one file",
@@ -129,6 +132,15 @@ impl Feature {
             Self::SoundAlikeVocabulary => "Sound-alike vocabulary",
             Self::ShortcutPicksMode => "Each shortcut picks a mode",
             Self::HistoryActions => "History actions",
+            Self::OnlyMyLanguages => "Only my languages",
+            Self::ToggleStopImmediately => "Stop immediately in Toggle mode",
+            Self::MeetingExcludeDictation => "Leave dictation out of meetings",
+            Self::MeetingPause => "Pause meeting recordings",
+            Self::MeetingImportCli => "Import audio from the command line",
+            Self::Translate => "Translate",
+            Self::WindowsProxySignIn => "Sign in to proxies with Windows",
+            Self::LocalOcr => "Read text from screen",
+            Self::KeyboardShortcuts => "Keyboard shortcuts",
         }
     }
 
@@ -173,6 +185,9 @@ impl Feature {
             }
             Self::KeepOnClipboard => {
                 "Leave the dictation on the clipboard after pasting instead of restoring what was there"
+            }
+            Self::PasteDictationAudio => {
+                "When you dictate into the OpenCode desktop app, Hex pastes the recording along with the words. OpenCode uses the audio when its model can listen, and the words otherwise. Nothing is saved."
             }
             Self::CopyOnly => "Put the dictation on the clipboard instead of pasting it",
             Self::ReturnToApp => {
@@ -321,6 +336,9 @@ impl Feature {
             Self::CalendarMenu => {
                 "Show your next calendar meetings in the menu bar menu. Choosing one with a call link opens it. That click doesn't start a recording."
             }
+            Self::HideUnansweredInvites => {
+                "Leave calendar invitations you haven't replied to out of upcoming meetings, reminders, and call matching."
+            }
             Self::VoicePrompt => {
                 "Say \"rewrite this\" and then what you want. Hex redoes the text with the mode's AI model."
             }
@@ -412,14 +430,23 @@ impl Feature {
             Self::MeetingMicrophoneMute => {
                 "Adds a mute button to meeting recordings. Hex keeps recording the call's audio but leaves out your microphone until you unmute."
             }
+            Self::MeetingImportCli => {
+                "Adds hex meetings import, so scripts and Shortcuts can turn an audio file into a meeting, as Import audio… does."
+            }
+            Self::MeetingPause => {
+                "Adds Pause to the recording capsule. While paused, Hex leaves out your microphone and the call's audio, and Resume carries on in the same meeting."
+            }
             Self::MeetingAudioSource => {
                 "Record one app or one output device in meetings instead of all computer audio"
             }
             Self::MiddleMouseDictation => {
                 "Hold the middle mouse button for half a second to start dictating hands-free, and again to finish. Escape cancels"
             }
+            Self::ScreenRecording => {
+                "Record an area, a window or an entire screen with optional audio"
+            }
             Self::ScreenshotAutoClose => {
-                "Close each screenshot card in the corner by itself after five seconds, unless your pointer is on it"
+                "Close each screenshot card in the corner by itself after 30 seconds, unless your pointer is on it"
             }
             Self::HideMeetingMenuBarTimer => {
                 "Show only Hex's recording icon in the menu bar while a meeting records, without the elapsed time beside it"
@@ -438,7 +465,7 @@ impl Feature {
             }
             Self::MeetingShortcut => "Start or stop recording a meeting with a keyboard shortcut",
             Self::UnifiedCapture => {
-                "One capture bar for screenshots and recordings, a finer crosshair, Shift to annotate, and a Trash target for cards"
+                "One capture bar for screenshots and recordings, a finer crosshair, and Shift to annotate"
             }
             Self::ClassicIndicator => {
                 "Show Hex's classic slim red recording bar instead of the dot indicator"
@@ -491,6 +518,23 @@ impl Feature {
             Self::ShortcutPicksMode => {
                 "Give each extra dictation shortcut its own mode, so its dictations use that mode's vocabulary, replacements, and rewrite instead of the ones matching the app in front"
             }
+            Self::OnlyMyLanguages => {
+                "On Auto, transcribe only in the languages you choose, so a short clip never comes out in a language you don't speak"
+            }
+            Self::ToggleStopImmediately => {
+                "Stop listening when you press the shortcut again. Text can appear sooner, but pressing too early can cut off your last word."
+            }
+            Self::MeetingExcludeDictation => {
+                "While a meeting records, Hex leaves your microphone out of it while you dictate. The call's audio keeps recording."
+            }
+            Self::Translate => "Translate your speech into another language.",
+            Self::WindowsProxySignIn => {
+                "When your network's proxy asks for a sign-in, Hex signs in with your Windows account so model downloads get through."
+            }
+            Self::LocalOcr => {
+                "Read text from the focused window screenshot with local OCR and add it as dictation context"
+            }
+            Self::KeyboardShortcuts => "List available shortcuts.",
         }
     }
 }

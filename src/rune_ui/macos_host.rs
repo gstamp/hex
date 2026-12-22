@@ -39,7 +39,9 @@ use crate::app_settings::{
 use crate::calendar::{AccessAnswer, CalendarAccess, CalendarSnapshot};
 use crate::desktop::host::DesktopAction;
 use crate::desktop::i18n::tr;
-use crate::desktop::login_item::{LoginItemFailure, LoginItemRequest, LoginItemWorker};
+use crate::desktop::login_item::{
+    LoginItemFailure, LoginItemRequest, LoginItemStatus, LoginItemWorker,
+};
 use crate::desktop::onboarding::{
     Input, PermissionAction, PermissionKind, PermissionState, ReturnFromSettings,
     StalePermissionTracker,
@@ -104,7 +106,10 @@ impl Backend {
                 | DesktopAction::RestartIntoUpdate
                 | DesktopAction::ConfirmUpdateSwitch
                 | DesktopAction::WindowFocused),
-            ) => crate::macos_rune::update_action(&action),
+            ) => match crate::macos_rune::update_action(&action) {
+                Err(error) if action.is_meeting_hold(&error) => Ok(()),
+                result => result,
+            },
             request => match &self.runtime {
                 Some(runtime) => runtime.send(request),
                 None => Err(eyre!("Hex's runtime is not running")),
@@ -444,7 +449,12 @@ pub(super) fn validate_hotkey(
             | ShortcutTarget::Meeting
             | ShortcutTarget::Cancel
             | ShortcutTarget::Screenshot
+            | ShortcutTarget::ScreenshotArea
+            | ShortcutTarget::ScreenshotWindow
+            | ShortcutTarget::ScreenshotScreen
+            | ShortcutTarget::ScreenshotHistory
             | ShortcutTarget::ScreenshotRecord
+            | ShortcutTarget::ScreenshotText
     ) && binding.key.is_none()
     {
         return Err(tr("Add a key"));
@@ -479,11 +489,11 @@ pub(super) fn focused_application_known() -> bool {
 }
 
 /// The native host reports the login item (`PlatformState::login_item`).
-pub(super) fn launch_at_login() -> Option<Result<bool, String>> {
+pub(super) fn launch_at_login() -> Option<Result<LoginItemStatus, String>> {
     None
 }
 
-pub(super) fn set_launch_at_login(_: bool) -> Result<bool, String> {
+pub(super) fn set_launch_at_login(_: bool) -> Result<LoginItemStatus, String> {
     Err("Launch at login goes through the macOS host".into())
 }
 
@@ -624,9 +634,12 @@ impl MacHost {
             MeetingRequest::Stop => self
                 .runtime()?
                 .meeting(crate::meeting::MeetingRequest::Stop),
-            MeetingRequest::Import(path) => self
-                .runtime()?
-                .meeting(crate::meeting::MeetingRequest::Import(path)),
+            MeetingRequest::Import(path) => {
+                self.runtime()?
+                    .meeting(crate::meeting::MeetingRequest::Import(
+                        crate::meeting::import_request::ImportRequest::file(path),
+                    ))
+            }
             MeetingRequest::DeleteTranscript { id, entries } => self
                 .runtime()?
                 .meeting(crate::meeting::MeetingRequest::DeleteTranscript { id, entries }),
@@ -747,6 +760,9 @@ impl NativeHost for MacHost {
             }
             PlatformRequest::OpenLoginItemSettings => {
                 let _ = self.request_login(LoginItemRequest::OpenSettings);
+            }
+            PlatformRequest::RefreshLoginItem => {
+                let _ = self.request_login(LoginItemRequest::Status);
             }
             PlatformRequest::InstallHexMicrophone
             | PlatformRequest::UninstallHexMicrophone
@@ -1479,6 +1495,34 @@ mod tests {
         );
         let chord = HotkeyBinding::paste_last_default();
         assert_eq!(validate_hotkey(ShortcutTarget::PasteLast, &chord), Ok(()));
+    }
+
+    #[test]
+    fn screenshot_shortcuts_need_a_key() {
+        let modifiers_only = HotkeyBinding {
+            modifiers: crate::app_settings::HotkeyModifiers::option_command(),
+            key: None,
+        };
+        for target in [
+            ShortcutTarget::Screenshot,
+            ShortcutTarget::ScreenshotArea,
+            ShortcutTarget::ScreenshotWindow,
+            ShortcutTarget::ScreenshotScreen,
+            ShortcutTarget::ScreenshotHistory,
+            ShortcutTarget::ScreenshotRecord,
+            ShortcutTarget::ScreenshotText,
+        ] {
+            assert_eq!(
+                validate_hotkey(target, &modifiers_only),
+                Err(tr("Add a key")),
+                "{target:?}"
+            );
+            assert_eq!(
+                validate_hotkey(target, &HotkeyBinding::screenshot_default()),
+                Ok(()),
+                "{target:?}"
+            );
+        }
     }
 
     const LEFT_OPTION: u64 = 0x0008_0020;

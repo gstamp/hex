@@ -8,7 +8,7 @@ use rune_kit::{Button, ButtonVariant};
 
 use super::super::controls::{CAPSULE, Paint, PushSize, status_dot};
 use super::super::glass;
-use super::metrics::{PANEL_PAD, PANEL_RADIUS, PANEL_WIDTH, ROW_GAP, ROW_HEIGHT};
+use super::metrics::{PANEL_PAD, PANEL_RADIUS, PANEL_WIDTH};
 use super::state::State;
 use super::stay::Stay;
 use super::{Capsule, ControllerCommand};
@@ -134,15 +134,6 @@ pub(super) fn poll(capsule: &mut Capsule, tx: &mut Tx) -> bool {
     false
 }
 
-/// Height added to the open pill's action block while Labs › Meeting radar is on.
-pub(super) fn mute_row_height() -> f32 {
-    if crate::labs::meeting_radar() {
-        ROW_HEIGHT + ROW_GAP
-    } else {
-        0.0
-    }
-}
-
 /// The subtle call-audio mute row on the expanded recording pill.
 pub(super) fn mute_row(p: Paint, capsule: &Capsule, open: bool) -> Option<El> {
     if !crate::labs::meeting_radar() {
@@ -209,7 +200,7 @@ fn action_button(
         .radius(CAPSULE.inner(CAPSULE.button_inset))
         .cursor(Cursor::Pointer)
         .no_window_drag()
-        .on_press_tx(on_press)
+        .on_press(on_press)
 }
 
 /// Renders the quiet "Tap on the Shoulder" alert card beside the recording pill.

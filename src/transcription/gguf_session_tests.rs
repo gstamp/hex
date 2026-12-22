@@ -1,4 +1,5 @@
 use super::*;
+use crate::transcription::prompt_echo::drop_vocabulary_echo;
 
 #[test]
 fn normalizes_spoken_numbers_and_punctuation() {
@@ -146,6 +147,59 @@ fn only_a_completed_run_inside_the_window_counts_as_recent() {
         Some(now - Duration::from_secs(60)),
         now,
         window
+    ));
+}
+
+#[test]
+fn a_discrete_gpu_prewarms_after_a_few_idle_seconds() {
+    // NVIDIA's Runtime D3 suspends a hybrid laptop's GPU after about 8 s, so
+    // its window ends before then; the CPU and integrated GPUs keep a minute.
+    let discrete = recent_run_window(true);
+    assert!(discrete < Duration::from_secs(8), "{discrete:?}");
+    assert_eq!(recent_run_window(false), RECENT_RUN);
+    let now = Instant::now();
+    assert!(!ran_within(
+        Some(now - Duration::from_secs(10)),
+        now,
+        discrete
+    ));
+}
+
+#[test]
+fn a_recording_rewarms_a_discrete_gpu_before_it_can_suspend() {
+    let start = Instant::now();
+    assert!(prewarm_due(None, start), "the first prewarm goes at once");
+    assert!(!prewarm_due(
+        Some(start),
+        start + Duration::from_millis(1_999)
+    ));
+    assert!(prewarm_due(Some(start), start + PREWARM_RESEND));
+
+    // A recording that starts just inside the window (its first prewarm is
+    // skipped) and lasts 30 s: simulate the sends and the engine's gate.
+    let mut last_run = start - Duration::from_millis(3_900);
+    let mut last_sent = None;
+    let mut longest_gap = Duration::ZERO;
+    let mut now = start;
+    while now < start + Duration::from_secs(30) {
+        if prewarm_due(last_sent, now) {
+            last_sent = Some(now);
+            if !ran_within(Some(last_run), now, recent_run_window(true)) {
+                last_run = now;
+            }
+        }
+        longest_gap = longest_gap.max(now - last_run);
+        now += Duration::from_millis(20);
+    }
+    assert!(
+        longest_gap < Duration::from_secs(8),
+        "the GPU went {longest_gap:?} without a run"
+    );
+    // The CPU and integrated GPUs stay idle: every repeat is a no-op.
+    assert!(ran_within(
+        Some(start),
+        start + Duration::from_secs(30),
+        recent_run_window(false)
     ));
 }
 
@@ -327,98 +381,6 @@ fn a_long_clip_skips_only_chunks_the_detector_hears_no_speech_in() {
     assert!(
         chunk_may_hold_speech(&chunk),
         "no detector keeps every chunk"
-    );
-}
-
-fn tone(amplitude: f32, samples: usize) -> Vec<f32> {
-    (0..samples)
-        .map(|index| amplitude * (index as f32 * 0.08).sin())
-        .collect()
-}
-
-fn clicks(samples: usize) -> Vec<f32> {
-    let mut audio = vec![0.0; samples];
-    for start in (0..samples).step_by(4_000) {
-        for sample in &mut audio[start..(start + 48).min(samples)] {
-            *sample = 0.8;
-        }
-    }
-    audio
-}
-
-const QWEN_TERMS: VocabularySlot = VocabularySlot::Terms {
-    max_terms: 24,
-    max_chars: 240,
-};
-
-#[test]
-fn speechless_runs_never_reach_a_term_list_model() {
-    use crate::transcription::speech_detector::override_for_test;
-    let silent = vec![0.0; 16_000];
-    assert!(
-        skips_speechless_terms_run(QWEN_TERMS, RunKind::Transcript, &silent),
-        "a muted microphone is digital silence even without a detector"
-    );
-    {
-        let _silent = override_for_test(Some(true));
-        assert!(
-            skips_speechless_terms_run(QWEN_TERMS, RunKind::Transcript, &silent),
-            "the level gate decides before the detector"
-        );
-    }
-    let _no_speech = override_for_test(Some(false));
-    for (name, audio) in [
-        (
-            "room tone at -75 dBFS",
-            tone(10f32.powf(-75.0 / 20.0), 16_000),
-        ),
-        (
-            "room tone at -65 dBFS",
-            tone(10f32.powf(-65.0 / 20.0), 16_000),
-        ),
-        (
-            "room tone at -58 dBFS",
-            tone(10f32.powf(-58.0 / 20.0), 16_000),
-        ),
-        ("keyboard clicks and transients", clicks(16_000)),
-    ] {
-        assert!(
-            skips_speechless_terms_run(QWEN_TERMS, RunKind::Transcript, &audio),
-            "{name}"
-        );
-    }
-}
-
-#[test]
-fn short_speech_and_other_vocabulary_slots_still_run() {
-    use crate::transcription::speech_detector::override_for_test;
-    let speech = tone(0.05, 8_000);
-    {
-        let _speech = override_for_test(Some(true));
-        assert!(
-            !skips_speechless_terms_run(QWEN_TERMS, RunKind::Transcript, &speech),
-            "a short utterance the detector hears runs"
-        );
-        assert!(
-            !skips_speechless_terms_run(VocabularySlot::Bias, RunKind::Transcript, &speech),
-            "Parakeet biases instead of prompting and is never skipped"
-        );
-    }
-    {
-        // Without the detector only digital silence is ruled out, so quiet
-        // room tone still reaches the model.
-        let _unavailable = override_for_test(None);
-        let room_tone = tone(10f32.powf(-58.0 / 20.0), 16_000);
-        assert!(!skips_speechless_terms_run(
-            QWEN_TERMS,
-            RunKind::Transcript,
-            &room_tone
-        ));
-    }
-    let silent = vec![0.0; 16_000];
-    assert!(
-        !skips_speechless_terms_run(QWEN_TERMS, RunKind::Warmup, &silent),
-        "a warm-up leaves the term list out, so it has no echo to avoid"
     );
 }
 
@@ -686,6 +648,27 @@ fn auto_needs_detection_only_from_models_that_take_a_language_hint() {
     ] {
         assert_eq!(validate_auto(model, false).unwrap(), None, "{model:?}");
     }
+    // A GigaAM with a language table takes a hint, and Auto runs its `auto`
+    // row with none though its runtime reports no detection (#4209).
+    let mut multilingual =
+        (*crate::transcription::models::definition(TranscriptionModelId::GigaAmV3)).clone();
+    multilingual.accepts_language_hint = true;
+    multilingual.supports_language_detection = true;
+    assert_eq!(
+        validate_gguf_artifact(
+            Path::new("import.gguf"),
+            &multilingual,
+            "gigaam",
+            "gigaam-v3-e2e-rnnt",
+            &TranscriptionSelection {
+                model: TranscriptionModelId::GigaAmV3,
+                language: AUTO_LANGUAGE.into(),
+            },
+            false,
+        )
+        .unwrap(),
+        None
+    );
     // A hint-taking model that detects still runs Auto with no hint.
     assert_eq!(
         validate_auto(TranscriptionModelId::WhisperLargeV3Turbo, true).unwrap(),

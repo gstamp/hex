@@ -674,6 +674,7 @@ impl Profiles {
                 &crate::dictation::cleanup::Dictation {
                     model: context.transcription_model,
                     language,
+                    heard: context.heard_language.as_deref(),
                     style,
                     numbers_only,
                     cancelled,
@@ -1281,7 +1282,7 @@ fn prepare_transcript(
     }
     let formatted;
     let transcript = if labs.spoken_formatting {
-        formatted = crate::dictation::spoken_formatting::apply(transcript);
+        formatted = crate::dictation::spoken_formatting::apply(transcript, language);
         formatted.as_str()
     } else if labs.clean_up_what_i_say
         && crate::dictation::cleanup::applies_to(language)
@@ -1299,11 +1300,17 @@ fn prepare_transcript(
     } else {
         transcript
     };
-    // Only English dictations drop fillers: "er" and "um" are ordinary words
-    // in other languages, and "auto" says nothing about the language.
+    // Only English dictations drop English fillers: "er" and "um" are
+    // ordinary words in other languages, and "auto" says nothing about the
+    // language. Russian, French, and "auto" ones drop Russian and French
+    // hesitations instead ("heu" only in French: it is German for hay).
     let unfilled =
         crate::dictation::filler_words::strip_if(transcript, language, labs.filler_words)
             .unwrap_or_else(|| transcript.to_owned());
+    // The same switch drops stuttered and pause-repeated function words in
+    // French and English, after the fillers so "de euh de" closes up too.
+    let unfilled = crate::dictation::repeats::strip_if(&unfilled, language, labs.filler_words)
+        .unwrap_or(unfilled);
     crate::dictation::italian_cleanup::apply_if(
         &unfilled,
         language,
@@ -1538,6 +1545,7 @@ mod tests {
     fn context(application: &str, url: Option<&str>) -> ContextSnapshot {
         ContextSnapshot {
             transcription_model: None,
+            heard_language: None,
             application: Some(application.into()),
             browser_url: url.map(|url| Url::parse(url).unwrap()),
             window_title: None,
@@ -2108,6 +2116,33 @@ mod tests {
     }
 
     #[test]
+    fn remove_filler_words_closes_up_a_repeat_around_a_hesitation() {
+        let labs = DictationLabs {
+            spoken_formatting: false,
+            spoken_symbols: false,
+            filler_words: true,
+            italian_cleanup: false,
+            clean_up_what_i_say: false,
+            dictation_style: None,
+            skip_short_rewrites: false,
+            tech_words: false,
+        };
+        let heard = "le prix de euh de la maison";
+        assert_eq!(
+            prepare_transcript(heard, "fr", Source::Dictation, labs),
+            "le prix de la maison"
+        );
+        let off = DictationLabs {
+            filler_words: false,
+            ..labs
+        };
+        assert_eq!(
+            prepare_transcript(heard, "fr", Source::Dictation, off),
+            heard
+        );
+    }
+
+    #[test]
     fn typed_text_skips_the_dictation_only_labs() {
         let labs = DictationLabs {
             spoken_formatting: true,
@@ -2301,15 +2336,15 @@ mod tests {
         for language in ["de", "zh", "es", "auto"] {
             let other = run(said, language, Source::Dictation, on);
             assert_eq!(other.text, as_heard);
-            // Detect says nothing about the language, so History says why
-            // the words stayed as heard (#3767); a picked language is the
-            // row's own "English only".
+            // Auto with no language reported says nothing about it, so
+            // History says why the words stayed as heard (#3767); a picked
+            // language is as asked.
             let fallback = other.observation.as_ref().map(|seen| {
                 assert_eq!(seen.profile, "Clean up what I say");
                 assert!(crate::dictation::cleanup::skipped_on_detect_language(seen));
                 seen.fallback.as_deref().unwrap()
             });
-            let detect = "the dictation language is Detect, and cleanup reads English only";
+            let detect = "the dictation language is Auto, and the speech model doesn't say which language it heard";
             assert_eq!(
                 fallback,
                 (language == "auto").then_some(detect),
@@ -3585,5 +3620,41 @@ mod tests {
             DictationLabs::default(),
         );
         assert_eq!(typed.text, said);
+    }
+
+    /// An Auto dictation the model heard as English runs Clean up what I
+    /// say; another language or no report leave it as heard.
+    #[test]
+    fn an_auto_dictation_heard_as_english_is_cleaned() {
+        let profiles = Profiles::new(Profile::new("Global", ""));
+        let cancelled = AtomicBool::new(false);
+        let said = "Um, so we go";
+        let run = |heard: Option<&str>| {
+            let context = ContextSnapshot {
+                heard_language: heard.map(str::to_owned),
+                ..context("Zed", None)
+            };
+            let labs = DictationLabs {
+                clean_up_what_i_say: true,
+                ..DictationLabs::default()
+            };
+            profiles
+                .process_cancellable_inner(
+                    said,
+                    "auto",
+                    &context,
+                    &cancelled,
+                    Source::Dictation,
+                    None,
+                    true,
+                    labs,
+                )
+                .text
+        };
+        crate::dictation::cleanup::stand_in_v2(Some(Ok(&["um", "so"])));
+        assert_eq!(run(Some("en")), "We go");
+        assert_eq!(run(Some("es")), said);
+        assert_eq!(run(None), said);
+        crate::dictation::cleanup::stand_in_v2(None);
     }
 }

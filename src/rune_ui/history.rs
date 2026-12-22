@@ -25,6 +25,7 @@ use crate::transcription::models::TranscriptionModelId;
 mod actions;
 mod audio;
 mod heatmap;
+mod ocr_prompt;
 mod selection;
 mod stats;
 #[cfg(all(target_os = "macos", hex_capture))]
@@ -176,9 +177,20 @@ impl HistoryPane {
         }
     }
 
+    pub(super) fn cancel_clear(&mut self, tx: &mut Tx) -> bool {
+        let armed = std::mem::take(&mut self.clear_armed);
+        if armed {
+            tx.focus("history-clear", tx.focus_visible());
+        }
+        armed
+    }
+
     /// Escape or Cancel: Delete… stops asking and returns focus to it.
     pub(super) fn cancel_delete(&mut self, tx: &mut Tx) -> bool {
-        if self.delete_armed.take().is_some() {
+        if std::mem::take(&mut self.selection.delete_armed) {
+            tx.focus("history-selection-delete", tx.focus_visible());
+            true
+        } else if self.delete_armed.take().is_some() {
             tx.focus("history-delete", tx.focus_visible());
             true
         } else {
@@ -332,6 +344,7 @@ impl HistoryPane {
                     kind,
                     raw_text: raw.into(),
                     final_text: final_text.into(),
+                    ocr_prompt: None,
                     application: app.map(str::to_owned),
                     processing: None,
                     audio_ms: 4200,
@@ -824,7 +837,7 @@ pub(super) fn pane(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> (Vec<El>, El) {
                             key: format!("history-entry{id}"),
                             title: entry.final_text.replace('\n', " "),
                             meta,
-                            meta_ink: entry.cancelled.then(|| p.faint()),
+                            meta_ink: None,
                             time: event_age(entry.timestamp_ms),
                             hover: vec![copy_action(ui, p, id, true)],
                             selected,
@@ -880,21 +893,34 @@ pub(super) fn clear_labels(ui: &Ui) -> (&'static str, &'static str) {
     (label, label)
 }
 
-/// The header's actions: Stats, with Labs › Dictation stats. How long
-/// History keeps things is a setting, in General › History.
+/// History links to its single retention control, including when it is off.
 fn header_actions(ui: &Ui, p: Paint) -> Vec<El> {
+    let mut actions = Vec::new();
     if ui.settings.labs.history_stats && ui.history.has_stats() {
-        return vec![button(
+        actions.push(button(
             p,
             "history-stats-open",
             tr("Stats"),
             ButtonKind::Secondary,
-            |ui: &mut Ui, _| {
-                ui.open_modal(Modal::HistoryStats);
-            },
-        )];
+            |ui: &mut Ui, _| ui.open_modal(Modal::HistoryStats),
+        ));
     }
-    Vec::new()
+    actions.push(
+        button(
+            p,
+            "history-settings",
+            tr("Retention"),
+            ButtonKind::Secondary,
+            |ui: &mut Ui, tx| {
+                ui.select_pane(Pane::General, tx);
+                tx.scroll_into_view("history-retention-row");
+                tx.focus("history-retention-row", true);
+            },
+        )
+        .label(tr("History retention"))
+        .help(tr("History retention")),
+    );
+    actions
 }
 
 /// Copy as an icon: a row's hover action, or the card's.
@@ -1052,6 +1078,9 @@ fn detail(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
                         .wrap(),
                 ),
         );
+    }
+    if let Some(prompt) = entry.ocr_prompt.as_deref() {
+        body = body.child(ocr_prompt::section(p, prompt));
     }
     body = body.child(ld::facts(p, facts));
     if ui.settings.labs.keep_recordings && entry.has_recording() {
@@ -1365,7 +1394,7 @@ fn language_row(ui: &Ui, p: Paint, pending: &Pending, layer: &mut Vec<El>) -> El
             }
         })
         .build(p.k, layer)
-        .on_press_tx(super::controls::revealing_press(
+        .on_press(super::controls::revealing_press(
             open,
             "again-language-content".into(),
             chosen,
@@ -1520,6 +1549,7 @@ mod tests {
                     kind: HistoryKind::Dictation,
                     raw_text: text.into(),
                     final_text: text.into(),
+                    ocr_prompt: None,
                     application: None,
                     processing: None,
                     audio_ms: 1_000,
@@ -1552,6 +1582,7 @@ mod tests {
                 kind: HistoryKind::Dictation,
                 raw_text: "alpha second".into(),
                 final_text: "alpha second".into(),
+                ocr_prompt: None,
                 application: None,
                 processing: None,
                 audio_ms: 1_000,

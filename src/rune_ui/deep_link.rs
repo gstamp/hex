@@ -73,7 +73,7 @@ impl LabsLink {
 }
 
 /// The main panes a `hex://settings/<pane>` link names.
-const PANES: [(&str, Pane); 6] = [
+const PANES: &[(&str, Pane)] = &[
     ("general", Pane::General),
     ("output", Pane::Output),
     // Only while Labs › Modes editor shows it; otherwise `open` logs and
@@ -81,6 +81,12 @@ const PANES: [(&str, Pane); 6] = [
     ("modes", Pane::Modes),
     ("history", Pane::History),
     ("meetings", Pane::Meetings),
+    #[cfg(hex_capture)]
+    ("capture", Pane::Capture),
+    #[cfg(hex_capture)]
+    ("annotate", Pane::Capture),
+    #[cfg(all(target_os = "macos", hex_capture))]
+    ("screenshots", Pane::Capture),
     ("voice-filter", Pane::VoiceFilter),
 ];
 

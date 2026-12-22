@@ -89,6 +89,8 @@ pub(super) struct Capabilities {
     /// Hex links its own `hex` onto PATH: General's Control with an agent
     /// installs the link and its sheet has a Command-line tool row (macOS).
     pub(super) cli_link: bool,
+    /// ScreenCaptureKit encoding, independent audio sources and movie delivery actions.
+    pub(super) recording_options: bool,
 }
 
 impl Capabilities {
@@ -115,6 +117,7 @@ impl Capabilities {
         meeting_import: false,
         airpods_direct_capture: true,
         cli_link: false,
+        recording_options: false,
     };
 
     pub(super) const MACOS: Self = Self {
@@ -140,6 +143,7 @@ impl Capabilities {
         meeting_import: true,
         airpods_direct_capture: false,
         cli_link: true,
+        recording_options: true,
     };
 
     pub(super) const WINDOWS: Self = Self {
@@ -165,6 +169,7 @@ impl Capabilities {
         meeting_import: false,
         airpods_direct_capture: false,
         cli_link: false,
+        recording_options: false,
     };
 
     /// This OS's capabilities, with the rows its window host decides.
@@ -512,15 +517,11 @@ impl PlatformState {
     /// Adopts what the window host's login item reported: `None` where the
     /// host has no such row (it stays unavailable), an error beside the last
     /// known state.
-    pub(super) fn set_login_item(&mut self, result: Option<Result<bool, String>>) {
+    pub(super) fn set_login_item(&mut self, result: Option<Result<LoginItemStatus, String>>) {
         match result {
             None => {}
-            Some(Ok(enabled)) => {
-                self.login_item = Some(if enabled {
-                    LoginItemStatus::Enabled
-                } else {
-                    LoginItemStatus::Disabled
-                });
+            Some(Ok(status)) => {
+                self.login_item = Some(status);
                 self.login_item_error = None;
             }
             Some(Err(error)) => {
@@ -710,6 +711,7 @@ pub(super) enum PlatformRequest {
     SystemAudio,
     SetLaunchAtLogin(bool),
     OpenLoginItemSettings,
+    RefreshLoginItem,
     InstallHexMicrophone,
     UninstallHexMicrophone,
     Meeting(MeetingRequest),
@@ -846,6 +848,10 @@ impl PlatformHost {
                     )
                     .map_err(|error| format!("{error:#}"))?;
                 }
+                if request == PlatformRequest::OpenLoginItemSettings {
+                    crate::desktop::opencode_catalog::open_url("ms-settings:startupapps")
+                        .map_err(|error| format!("{error:#}"))?;
+                }
                 if let PlatformRequest::Scrawl(request) = request {
                     scrawl_request(request);
                 }
@@ -891,6 +897,20 @@ impl PlatformHost {
 
     pub(super) fn is_fixture(&self) -> bool {
         matches!(self, Self::Fixture(_))
+    }
+
+    /// Re-reads Launch at login from the OS (non-blocking worker refresh on
+    /// macOS, direct registry/autostart read on Windows and Linux). Fixtures
+    /// keep their scripted state untouched.
+    pub(super) fn refresh_login_item(&mut self, state: &mut PlatformState) {
+        match self {
+            Self::Local(_) => state.set_login_item(super::host::launch_at_login()),
+            Self::Native(host) => {
+                state.login_item_checking = true;
+                let _ = host.send(PlatformRequest::RefreshLoginItem);
+            }
+            Self::Fixture(_) => {}
+        }
     }
 }
 
@@ -1030,6 +1050,12 @@ const DIFFERENCES: &[(&str, Difference)] = &[
         ),
     ),
     (
+        "recording_options",
+        Difference::Pending(
+            "Windows and Linux record with fixed backend settings and save directly to a folder",
+        ),
+    ),
+    (
         "cli_link",
         Difference::OsPattern(
             "hex stays inside Hex.app on macOS; the Linux and Windows installers put it on PATH",
@@ -1040,7 +1066,7 @@ const DIFFERENCES: &[(&str, Difference)] = &[
 impl Capabilities {
     /// Every capability by name. Destructuring makes a new capability a
     /// compile error here until it is named.
-    pub(super) fn fields(self) -> [(&'static str, bool); 21] {
+    pub(super) fn fields(self) -> [(&'static str, bool); 22] {
         let Self {
             os: _,
             meetings,
@@ -1064,6 +1090,7 @@ impl Capabilities {
             meeting_import,
             airpods_direct_capture,
             cli_link,
+            recording_options,
         } = self;
         [
             ("meetings", meetings),
@@ -1087,6 +1114,7 @@ impl Capabilities {
             ("meeting_import", meeting_import),
             ("airpods_direct_capture", airpods_direct_capture),
             ("cli_link", cli_link),
+            ("recording_options", recording_options),
         ]
     }
 }

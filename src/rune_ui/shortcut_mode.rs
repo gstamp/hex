@@ -126,7 +126,7 @@ pub(super) fn row(ui: &Ui, p: Paint) -> El {
         p,
         "shortcut-mode",
         Some(&HAND),
-        tr("Shortcut mode"),
+        tr("Shortcut behavior"),
         None,
         value_button(
             p,

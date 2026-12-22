@@ -7,6 +7,7 @@ mod backup;
 #[cfg(target_os = "macos")]
 pub(crate) mod browser_media;
 mod call_input;
+pub(crate) mod capture_marker;
 #[cfg(target_os = "windows")]
 mod default_endpoint;
 mod devices;
@@ -38,6 +39,9 @@ mod routes;
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) mod silent_stream;
 mod stream;
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod stream_clock;
 pub(crate) mod system_idle;
 mod transport;
 #[cfg_attr(any(target_os = "linux", target_os = "windows"), allow(dead_code))]
@@ -70,10 +74,12 @@ pub use recovering::{RecoveringAudioInput, RecoveringAudioInputEvent};
 #[cfg(target_os = "macos")]
 pub use routes::notify_audio_service_restarted;
 #[cfg_attr(not(target_os = "linux"), allow(unused_imports))]
+pub(crate) use routes::notify_input_listing_changed;
+#[cfg_attr(not(target_os = "linux"), allow(unused_imports))]
 pub(crate) use routes::notify_input_route_changed;
 pub use routes::{
-    audio_service_restart_generation, input_route_generation, output_route_generation,
-    set_avoid_bluetooth_microphone,
+    audio_service_restart_generation, input_listing_generation, input_route_generation,
+    output_route_generation, set_avoid_bluetooth_microphone,
 };
 
 #[cfg(target_os = "windows")]

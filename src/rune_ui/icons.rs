@@ -3,27 +3,6 @@
 
 use rune::Icon;
 
-/// A decorative line icon on the small neutral tile shared by Labs and What's new.
-pub(super) fn tile(p: super::Paint, icon: &'static Icon, size: f32) -> rune::El {
-    rune::el()
-        .key("tile")
-        .size(size, size)
-        .center()
-        .radius(if size > 40.0 {
-            p.k.radius.lg
-        } else {
-            p.k.radius.md
-        })
-        .fill(p.k.c.layer_02)
-        .border(p.hair, p.k.c.border_weak)
-        .a11y_hidden()
-        .child(
-            rune::icon(icon, (size * 0.5).round())
-                .key("glyph")
-                .color(p.k.c.icon_base),
-        )
-}
-
 macro_rules! line_icon {
     ($static:ident, $name:literal, [$($d:literal),+ $(,)?]) => {
         line_icon!($static, $name, "1.75", [$($d),+]);
@@ -357,6 +336,11 @@ line_icon!(
 );
 line_icon!(BOX_TOOL, "hex-row-box", ["M4 5h16v14H4z"]);
 line_icon!(TEXT_TOOL, "hex-row-text-tool", ["M5 5h14", "M12 5v15"]);
+pub(super) static REDACT_TOOL: Icon = Icon {
+    name: "hex-row-redact",
+    view: 24.0,
+    body: r#"<path d="M3 4h18v2H3zM2 9h20v6H2zM3 18h12v2H3z" fill="currentColor"/>"#,
+};
 line_icon!(
     CROP_TOOL,
     "hex-row-crop",
@@ -371,4 +355,27 @@ line_icon!(
     REDO,
     "hex-row-redo",
     ["m15 14 5-5-5-5", "M20 9H9.5a5.5 5.5 0 0 0 0 11H13"]
+);
+#[cfg(all(target_os = "macos", hex_capture))]
+line_icon!(
+    SCAN_TEXT,
+    "hex-row-scan-text",
+    [
+        "M3 7V5a2 2 0 0 1 2-2h2",
+        "M17 3h2a2 2 0 0 1 2 2v2",
+        "M21 17v2a2 2 0 0 1-2 2h-2",
+        "M7 21H5a2 2 0 0 1-2-2v-2",
+        "M7 8h8",
+        "M7 12h10",
+        "M7 16h6",
+    ]
+);
+#[cfg(all(target_os = "macos", hex_capture))]
+line_icon!(
+    CORNER,
+    "hex-row-corner",
+    [
+        "M21 9V6a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h4",
+        "M14 13h6a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2h-6a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2z",
+    ]
 );

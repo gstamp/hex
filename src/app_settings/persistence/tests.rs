@@ -106,6 +106,88 @@ fn a_retired_yearly_stats_key_never_returns_to_the_file() {
     assert_eq!(saved["labs"]["history_stats"], json!(true));
 }
 
+/// The retired Inline settings search and New settings window switches load
+/// cleanly and never return to the file; the General agent setup's finished
+/// flag keeps reading the key it first shipped under.
+#[test]
+fn retired_new_settings_window_keys_strip_and_agents_done_keeps_its_alias() {
+    let file = SettingsFile::new(
+        br#"{"labs":{"sidebar_search":true,"settings_rows":true,"settings_rows_icons":"none","new_settings_window":true,"new_settings_window_icons":"limited","settings_rows_agents_done":true}}"#,
+    );
+    let (settings, issue) = AppSettings::load_checked_from(&file.path).unwrap();
+    assert!(issue.is_none());
+    assert!(settings.labs.new_settings_window_agents_done);
+    let mut changed = settings.clone();
+    changed.sound_effect_volume = 0.37;
+    settings
+        .update_at(&changed, &file.path, Policy::default())
+        .unwrap();
+    assert!(file.backups().is_empty(), "nothing was unreadable");
+    let saved: Value = serde_json::from_slice(&fs::read(&file.path).unwrap()).unwrap();
+    for old in [
+        "sidebar_search",
+        "settings_rows",
+        "settings_rows_icons",
+        "new_settings_window",
+        "new_settings_window_icons",
+        "settings_rows_agents_done",
+    ] {
+        assert!(saved["labs"].get(old).is_none(), "{old}: {saved}");
+    }
+    assert_eq!(
+        saved["labs"]["new_settings_window_agents_done"],
+        json!(true)
+    );
+
+    let file = SettingsFile::new(
+        br#"{"labs":{"settings_rows_agents_done":false,"new_settings_window_agents_done":true}}"#,
+    );
+    let (settings, issue) = AppSettings::load_checked_from(&file.path).unwrap();
+    assert!(issue.is_none());
+    assert!(
+        settings.labs.new_settings_window_agents_done,
+        "the current key wins beside its alias"
+    );
+}
+
+#[test]
+fn an_old_lab_key_beside_its_new_name_keeps_every_lab() {
+    let file = SettingsFile::new(
+        br#"{"labs":{"cohere_spellings":false,"vocabulary_spellings":true,"live_text":true}}"#,
+    );
+    let (settings, issue) = AppSettings::load_checked_from(&file.path).unwrap();
+    assert!(issue.is_none());
+    assert!(settings.labs.vocabulary_spellings, "the current key wins");
+    assert!(
+        settings.labs.live_text,
+        "other labs keep their saved values"
+    );
+    let mut changed = settings.clone();
+    changed.sound_effect_volume = 0.37;
+    settings
+        .update_at(&changed, &file.path, Policy::default())
+        .unwrap();
+    assert!(file.backups().is_empty(), "nothing was unreadable");
+    let saved: Value = serde_json::from_slice(&fs::read(&file.path).unwrap()).unwrap();
+    assert!(saved["labs"].get("cohere_spellings").is_none(), "{saved}");
+    assert_eq!(saved["labs"]["vocabulary_spellings"], json!(true));
+}
+
+#[test]
+fn an_old_lab_key_alone_is_saved_under_its_new_name() {
+    let file = SettingsFile::new(br#"{"labs":{"cohere_spellings":true}}"#);
+    let settings = AppSettings::load_from(&file.path).unwrap();
+    assert!(settings.labs.vocabulary_spellings);
+    let mut changed = settings.clone();
+    changed.sound_effect_volume = 0.37;
+    settings
+        .update_at(&changed, &file.path, Policy::default())
+        .unwrap();
+    let saved: Value = serde_json::from_slice(&fs::read(&file.path).unwrap()).unwrap();
+    assert!(saved["labs"].get("cohere_spellings").is_none(), "{saved}");
+    assert_eq!(saved["labs"]["vocabulary_spellings"], json!(true));
+}
+
 #[test]
 fn a_retired_playground_switch_loads_cleanly_without_backup() {
     for raw in [
@@ -116,6 +198,11 @@ fn a_retired_playground_switch_loads_cleanly_without_backup() {
         br#"{"labs":{"failure_notices":false,"confirm_long_cancels":true,"meeting_indicator_display":true,"calendar_bulk_select":false}}"#.as_slice(),
         br#"{"labs":{"paste_last_picker":true,"keep_cancelled_words":false}}"#.as_slice(),
         br#"{"labs":{"paste_last_picker":false}}"#.as_slice(),
+        // A development build's switch that never shipped.
+        br#"{"labs":{"clean_up_on_auto":true}}"#.as_slice(),
+        // New settings window and Inline settings search graduated.
+        br#"{"labs":{"new_settings_window":true,"new_settings_window_icons":"none","settings_rows":false,"settings_rows_icons":"limited","sidebar_search":true}}"#.as_slice(),
+        br#"{"labs":{"settings_rows_agents_done":true}}"#.as_slice(),
     ] {
         let file = SettingsFile::new(raw);
         let (settings, issue) = AppSettings::load_checked_from(&file.path).unwrap();
@@ -130,6 +217,12 @@ fn a_retired_playground_switch_loads_cleanly_without_backup() {
             "must not create unreadable backup"
         );
     }
+
+    let file = SettingsFile::new(br#"{"labs":{"settings_rows_agents_done":true}}"#);
+    let (settings, issue) = AppSettings::load_checked_from(&file.path).unwrap();
+    assert!(issue.is_none());
+    assert!(settings.labs.new_settings_window_agents_done);
+    assert!(file.backups().is_empty());
 }
 
 /// SenseVoice Small was removed from the catalog for its upstream licence. A

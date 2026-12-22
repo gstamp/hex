@@ -13,6 +13,7 @@ mod embedded;
 mod human;
 mod launch;
 mod local_models;
+mod meeting_import;
 mod prepare;
 mod progress;
 mod transcribe;
@@ -294,7 +295,8 @@ pub enum ModelCommand {
         /// A model id from `hex model list`.
         model: String,
         /// A language the model supports (default: its best match for the
-        /// current language).
+        /// current language), or a comma list such as en,es: Auto, picking
+        /// only among those (Labs › Only my languages).
         #[arg(long)]
         language: Option<String>,
         #[command(flatten)]
@@ -815,6 +817,12 @@ fn meetings(command: crate::control::transcript_cli::MeetingsCommand) -> u8 {
         MeetingsCommand::RestoreTranscript { id, output } => {
             send(ControlCommand::MeetingRestoreTranscript { id }, output)
         }
+        MeetingsCommand::Import {
+            file,
+            title,
+            started_at,
+            output,
+        } => meeting_import::import(&file, title, started_at.as_deref(), output),
         command => report(crate::control::transcript_cli::meetings(&command)),
     }
 }

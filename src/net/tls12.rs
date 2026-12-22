@@ -15,23 +15,23 @@ use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex};
 
 use native_tls::{HandshakeError, Protocol, TlsConnector, TlsStream};
-use ureq::unversioned::resolver::DefaultResolver;
 use ureq::unversioned::transport::{
-    Buffers, ConnectProxyConnector, ConnectionDetails, Connector, Either, LazyBuffers, NextTimeout,
-    TcpConnector, Transport, TransportAdapter,
+    Buffers, ConnectionDetails, Connector, Either, LazyBuffers, NextTimeout, TcpConnector,
+    Transport, TransportAdapter,
 };
 
 /// The newest TLS version Hex's HTTPS asks Schannel for.
 pub const MAX: Protocol = Protocol::Tlsv12;
 
 /// An agent with `config` whose HTTPS connections stop at [`MAX`]: an HTTP
-/// CONNECT proxy when configured, else TCP, then TLS.
+/// CONNECT proxy when configured (signing in with Windows when it asks and
+/// the lab is on), else TCP, then TLS.
 pub fn agent(config: ureq::config::Config) -> ureq::Agent {
     let connector =
-        ().chain(ConnectProxyConnector::default())
+        ().chain(super::proxy_sign_in::SignInProxy::windows())
             .chain(TcpConnector::default())
             .chain(Tls12);
-    ureq::Agent::with_parts(config, connector, DefaultResolver::default())
+    ureq::Agent::with_parts(config, connector, super::families::Interleaved)
 }
 
 /// The Schannel settings Hex connects with.

@@ -58,7 +58,9 @@ App and model downloads have different hosts. Managed networks may need to allow
   downloads and updates (`downloads.hex.kitlangton.dev` too for releases up to
   2.3.1, which reach it through a redirect).
 - GitHub release downloads and their asset delivery host for the alternative DMG
-  and, on macOS while Labs › Clean up what I say is on, its cleanup model.
+  and, on macOS while Clean up what I say is on and can run (Language is
+  English, or Auto with a model that reports the language it heard: Whisper,
+  Qwen3-ASR, or Cohere Transcribe 2), its cleanup model.
 - `huggingface.co` and its model download CDN for dictation-model setup.
   Where huggingface.co is blocked or slow, set `HF_ENDPOINT` to an HTTPS
   Hugging Face mirror (for example `HF_ENDPOINT=https://hf-mirror.com`) in
@@ -95,6 +97,13 @@ managed network:
   evaluated, so Hex passes over it to the next HTTP or HTTPS proxy in the list
   (#1235), and a PAC-only network needs `HTTPS_PROXY`. Linux: the environment only. A proxy that
   needs a sign-in (NTLM, Kerberos) fails with "the proxy needs a sign-in".
+  On Windows, Labs › Sign in to proxies with Windows (`labs.windows_proxy_sign_in`,
+  off by default, #4131) answers an HTTP proxy's 407 that offers `Negotiate`
+  or `NTLM` with the signed-in user's sign-in through SSPI (Kerberos or NTLM,
+  as Windows picks; `src/net/proxy_sign_in.rs`) and retries the CONNECT. It
+  asks first and signs in only when challenged, only to the proxy (never the
+  destination), keeps and logs no token, and leaves TLS checks unchanged. An
+  HTTPS proxy or a proxy URL with its own user name is handled as before.
 - TLS: the platform's own (SChannel, Security.framework, OpenSSL) with the
   system's trusted roots, so a TLS-inspecting firewall whose root certificate
   IT installed is trusted. A missing root shows as "the certificate isn't
@@ -108,6 +117,9 @@ managed network:
   a Windows bypass list sends a host direct, the log says so and names the
   setting. Otherwise a host Hex reaches without a proxy isn't logged (on macOS
   that includes the network's exceptions list and PAC-only networks).
+  Hex tries a host's addresses alternating IPv6 and IPv4, as browsers do,
+  so a network whose IPv6 route to one host is down (Windows lists IPv6
+  first) still connects over IPv4 instead of timing out (#3861).
   Downloads go in ranged pieces over one kept-alive connection per host,
   with a 5 minute bound each, so a stalled connection fails instead of
   hanging, and resume where they stopped. Pieces start at 8 MB and double,

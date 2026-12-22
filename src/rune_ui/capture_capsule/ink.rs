@@ -421,29 +421,35 @@ fn visible_strokes(
 
 /// The recording keeps every stroke for export; the overlay needs only
 /// those still visible. Filter while borrowed, before cloning their points.
+/// Each lock is taken and released in its own statement: the input thread
+/// locks `live_ink` before `strokes`, so holding both here would deadlock.
 fn visible_snapshot(
     telemetry: &scrawl_capture::capture::SharedCaptureTelemetry,
     now_ms: u64,
 ) -> InkSnapshot {
+    let target = *telemetry
+        .target_frame
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let strokes = visible_strokes(
+        &telemetry.strokes.lock().unwrap_or_else(|e| e.into_inner()),
+        now_ms,
+    );
+    let live = telemetry
+        .live_ink
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let laser = telemetry
+        .active_laser
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     InkSnapshot {
-        target: *telemetry
-            .target_frame
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()),
-        strokes: visible_strokes(
-            &telemetry.strokes.lock().unwrap_or_else(|e| e.into_inner()),
-            now_ms,
-        ),
-        live: telemetry
-            .live_ink
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone(),
-        laser: telemetry
-            .active_laser
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone(),
+        target,
+        strokes,
+        live,
+        laser,
         glow: telemetry.start_glow.load(Ordering::Acquire),
     }
 }
@@ -719,7 +725,8 @@ fn escape(_: &mut InkState, key: &rune::KeyEvent, _: &mut Tx) -> bool {
 
 /// The whole screen. While Annotate draws, every pointer move draws and
 /// the screen takes the pointer, except a hole over the capsule's pill (top
-/// centre, where the capsule's panel sits), so the pen can be clicked off.
+/// centre, where the capsule's panel was placed), so the pen can be clicked
+/// off. Both overlays measure from the output's true top, past any bar.
 /// `scale` is the screen's pixels per point, and `space` is where the
 /// overlay lays out (XWayland or a layer surface), which [`INK_ROOT`]'s
 /// laid-out size reads.
@@ -757,7 +764,7 @@ fn draw_surface(drawing: bool, scale: f32, space: crate::capture_host::InkSpace)
     let [px, py, pw, ph] = crate::capture_host::capsule_pill().unwrap_or([0.0; 4]);
     // The pill's offset from the panel's centre, which is the screen's.
     let off = px + pw * 0.5 - PANEL_W * 0.5;
-    let top = super::PANEL_MARGIN + py;
+    let top = pill_top(py);
     let regions = col()
         .w_full()
         .h_full()
@@ -783,6 +790,14 @@ fn draw_surface(drawing: bool, scale: f32, space: crate::capture_host::InkSpace)
             },
         )
         .child(regions)
+}
+
+/// The capsule's pill's top in screen points, `pill_y` down its panel: from
+/// where the panel was last placed, which drops below a meeting capsule in
+/// its way.
+#[cfg(target_os = "linux")]
+fn pill_top(pill_y: f32) -> f32 {
+    crate::capture_host::capsule_margin().unwrap_or(super::PANEL_MARGIN) + pill_y
 }
 
 /// One canvas holding `segments` (from, to, width), cropped to their bounds
@@ -822,8 +837,11 @@ pub(crate) fn layer(
     });
     Some(
         canvas(shape)
+            .key("hud-ink-layer")
             .absolute(origin[0], origin[1])
-            .size(hi[0] - lo[0] + 2.0 * reach, hi[1] - lo[1] + 2.0 * reach),
+            .size(hi[0] - lo[0] + 2.0 * reach, hi[1] - lo[1] + 2.0 * reach)
+            .instant_changes()
+            .instant_entrances(),
     )
 }
 
@@ -965,5 +983,15 @@ pub(crate) mod tests {
             Scene::at(&ink, 0, Some([300.0, 250.0])).tip,
             Some([200.0, 200.0])
         );
+    }
+
+    /// The hole the pen is clicked off through follows the panel as placed,
+    /// so a capsule dropped below a meeting capsule stays clickable.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_pens_hole_follows_the_placed_capsule() {
+        let dropped = super::super::PANEL_MARGIN + 60.0;
+        crate::capture_host::set_capsule_margin(dropped);
+        assert_eq!(pill_top(22.0), dropped + 22.0);
     }
 }

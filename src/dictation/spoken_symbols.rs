@@ -1,15 +1,21 @@
 //! Labs › Spoken symbols: whole spoken words for punctuation and symbols
 //! become the characters, joined to their neighbours as written text joins
 //! them: "hashtag release" is "#release", "my underscore variable" is
-//! "my_variable", and "done comma thanks" is "done, thanks". Spanish words
+//! "my_variable", and "done comma thanks" is "done, thanks". "question
+//! mark" and "exclamation mark" (or "point") end the sentence and replace
+//! the sentence mark a model wrote before them (#4222). Spanish words
 //! ("arroba", "guion bajo", "punto y coma", …) work too, in Spanish and
 //! "auto" dictations only, so Italian or Portuguese "coma" (a coma) stays
-//! a word; "arroba" works in every language. Matching ignores case and
-//! Spanish accents and needs word boundaries, so "commas" or "hashtags"
+//! a word; "arroba" works in every language. Italian words ("virgola",
+//! "punto e virgola", "due punti", …; #4059) work in Italian and "auto"
+//! dictations only, and Russian words ("запятая", "точка с запятой",
+//! "двоеточие", …; #4190) in Russian and "auto" dictations only. Matching
+//! ignores case and
+//! accents and needs word boundaries, so "commas" or "hashtags"
 //! stay as they are. The commas, periods, and spaces a model puts around a
 //! spoken symbol go with it.
 
-use super::spoken_formatting::fold;
+use super::spoken_formatting::{fold, reads};
 
 /// Which neighbour a symbol attaches to.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -33,6 +39,9 @@ const SYMBOLS: &[(&[&str], char, Join)] = &[
     (&["comma"], ',', Join::Previous),
     (&["semicolon"], ';', Join::Previous),
     (&["colon"], ':', Join::Previous),
+    (&["question", "mark"], '?', Join::Previous),
+    (&["exclamation", "mark"], '!', Join::Previous),
+    (&["exclamation", "point"], '!', Join::Previous),
     (&["arroba"], '@', Join::Next),
 ];
 
@@ -47,17 +56,41 @@ const SPANISH: &[(&[&str], char, Join)] = &[
     (&["dos", "puntos"], ':', Join::Previous),
 ];
 
-/// Whether a dictation in `language` reads the Spanish words: Spanish
-/// ("es", "es-MX"), or "auto" and no language, which say nothing about it.
-fn reads_spanish(language: &str) -> bool {
-    let language = language.trim();
-    let primary = language.split(['-', '_']).next().unwrap_or_default();
-    language.is_empty() || language == "auto" || primary.eq_ignore_ascii_case("es")
+/// The Italian words, read only in Italian and "auto" dictations.
+const ITALIAN: &[(&[&str], char, Join)] = &[
+    (&["trattino", "basso"], '_', Join::Both),
+    (&["punto", "e", "virgola"], ';', Join::Previous),
+    (&["virgola"], ',', Join::Previous),
+    (&["due", "punti"], ':', Join::Previous),
+    (&["chiocciola"], '@', Join::Next),
+    (&["cancelletto"], '#', Join::Next),
+];
+
+/// The Russian words, read only in Russian and "auto" dictations. "ё" is
+/// matched as "е", so "подчёркивание" and "подчеркивание" both match.
+const RUSSIAN: &[(&[&str], char, Join)] = &[
+    (&["нижнее", "подчеркивание"], '_', Join::Both),
+    (&["дефис"], '-', Join::Both),
+    (&["точка", "с", "запятои"], ';', Join::Previous),
+    (&["запятая"], ',', Join::Previous),
+    (&["двоеточие"], ':', Join::Previous),
+];
+
+/// Which language-specific word lists a dictation reads.
+#[derive(Clone, Copy)]
+struct Languages {
+    spanish: bool,
+    italian: bool,
+    russian: bool,
 }
 
 /// `transcript`, dictated in `language`, with its spoken symbols applied.
 pub fn apply(transcript: &str, language: &str) -> String {
-    let spanish = reads_spanish(language);
+    let languages = Languages {
+        spanish: reads(language, "es"),
+        italian: reads(language, "it"),
+        russian: reads(language, "ru"),
+    };
     let chars: Vec<char> = transcript.chars().collect();
     let mut out = String::with_capacity(transcript.len());
     // Where the last symbol written ends, so trimming never removes it.
@@ -65,7 +98,7 @@ pub fn apply(transcript: &str, language: &str) -> String {
     let mut index = 0;
     while index < chars.len() {
         let word_start = index == 0 || !chars[index - 1].is_alphanumeric();
-        if word_start && let Some((symbol, join, end)) = symbol_at(&chars, index, spanish) {
+        if word_start && let Some((symbol, join, end)) = symbol_at(&chars, index, languages) {
             index = emit(&mut out, &mut floor, symbol, join, &chars, end);
             continue;
         }
@@ -76,11 +109,15 @@ pub fn apply(transcript: &str, language: &str) -> String {
 }
 
 /// The symbol whose words start at `start`, and where they end.
-fn symbol_at(chars: &[char], start: usize, spanish: bool) -> Option<(char, Join, usize)> {
-    let spanish = if spanish { SPANISH } else { &[] };
+fn symbol_at(chars: &[char], start: usize, languages: Languages) -> Option<(char, Join, usize)> {
+    let spanish = if languages.spanish { SPANISH } else { &[] };
+    let italian = if languages.italian { ITALIAN } else { &[] };
+    let russian = if languages.russian { RUSSIAN } else { &[] };
     SYMBOLS
         .iter()
         .chain(spanish)
+        .chain(italian)
+        .chain(russian)
         .find_map(|(words, symbol, join)| {
             let mut position = start;
             for (number, word) in words.iter().enumerate() {
@@ -132,6 +169,24 @@ fn skip(chars: &[char], mut index: usize) -> usize {
     index
 }
 
+/// Whether `c` ends a sentence.
+fn ends_sentence(c: char) -> bool {
+    matches!(c, '.' | '?' | '!')
+}
+
+/// Removes trailing spaces, model commas, and the model's own sentence
+/// marks ("ready. Question mark." is "ready?"), never below `floor`.
+fn trim_sentence_end(out: &mut String, floor: usize) {
+    trim_end(out, floor);
+    while out.len() > floor
+        && let Some(last) = out.chars().next_back()
+        && ends_sentence(last)
+    {
+        out.pop();
+    }
+    trim_end(out, floor);
+}
+
 /// Writes `symbol` and returns where the text continues.
 fn emit(
     out: &mut String,
@@ -141,12 +196,23 @@ fn emit(
     chars: &[char],
     end: usize,
 ) -> usize {
-    if join != Join::Next {
+    if ends_sentence(symbol) {
+        trim_sentence_end(out, *floor);
+    } else if join != Join::Next {
         trim_end(out, *floor);
     }
     out.push(symbol);
     *floor = out.len();
-    let next = skip(chars, end);
+    let mut next = skip(chars, end);
+    // The model's own mark after a spoken one: "Question mark?" is "?".
+    if ends_sentence(symbol) {
+        while chars
+            .get(next)
+            .is_some_and(|&c| is_space(c) || matches!(c, ',' | '.' | '?' | '!'))
+        {
+            next += 1;
+        }
+    }
     if join == Join::Previous
         && chars.get(next).is_some_and(|&c| {
             !matches!(
@@ -185,6 +251,25 @@ mod tests {
     }
 
     #[test]
+    fn spoken_sentence_marks_replace_the_models_own() {
+        assert_eq!(
+            apply("Is the build ready question mark"),
+            "Is the build ready?"
+        );
+        assert_eq!(
+            apply("Is the build ready. Question mark."),
+            "Is the build ready?"
+        );
+        assert_eq!(apply("Is it ready? Question mark?"), "Is it ready?");
+        assert_eq!(apply("We shipped exclamation mark"), "We shipped!");
+        assert_eq!(apply("We shipped. Exclamation point."), "We shipped!");
+        assert_eq!(apply("ready question mark yes"), "ready? yes");
+        assert_eq!(apply("what question mark question mark"), "what??");
+        assert_eq!(apply("Done... question mark"), "Done?");
+        assert_eq!(apply("wait, exclamation mark, now"), "wait! now");
+    }
+
+    #[test]
     fn spanish_words_become_symbols_with_or_without_accents() {
         assert_eq!(apply("escríbeme a arroba casa"), "escríbeme a @casa");
         assert_eq!(apply("mi guion bajo variable"), "mi_variable");
@@ -219,6 +304,52 @@ mod tests {
     }
 
     #[test]
+    fn italian_words_are_read_only_in_italian_and_auto_dictations() {
+        for language in ["it", "it-IT", "auto", ""] {
+            let apply = |text| apply_in(text, language);
+            assert_eq!(apply("ciao virgola come stai"), "ciao, come stai");
+            assert_eq!(apply("Ciao, virgola, come stai."), "Ciao, come stai.");
+            assert_eq!(apply("uno punto e virgola due"), "uno; due");
+            assert_eq!(apply("la lista due punti mele"), "la lista: mele");
+            assert_eq!(
+                apply("mia variabile trattino basso uno"),
+                "mia variabile_uno"
+            );
+            assert_eq!(apply("scrivi a chiocciola casa"), "scrivi a @casa");
+            assert_eq!(apply("cancelletto rilascio"), "#rilascio");
+            assert_eq!(apply("ciao comma grazie"), "ciao, grazie");
+            assert_eq!(apply("le virgole"), "le virgole");
+        }
+        for language in ["en", "es", "pt-BR"] {
+            assert_eq!(apply_in("hola virgola", language), "hola virgola");
+        }
+    }
+
+    #[test]
+    fn russian_words_are_read_only_in_russian_and_auto_dictations() {
+        for language in ["ru", "ru-RU", "auto", ""] {
+            let apply = |text| apply_in(text, language);
+            assert_eq!(apply("привет запятая как дела"), "привет, как дела");
+            assert_eq!(apply("Привет, Запятая, как дела."), "Привет, как дела.");
+            assert_eq!(apply("раз точка с запятой два"), "раз; два");
+            assert_eq!(apply("список двоеточие яблоки"), "список: яблоки");
+            assert_eq!(
+                apply("моя нижнее подчёркивание переменная"),
+                "моя_переменная"
+            );
+            assert_eq!(
+                apply("моя нижнее подчеркивание переменная"),
+                "моя_переменная"
+            );
+            assert_eq!(apply("кто дефис то"), "кто-то");
+            assert_eq!(apply("запятые и двоеточия"), "запятые и двоеточия");
+        }
+        for language in ["en", "uk", "it"] {
+            assert_eq!(apply_in("раз запятая два", language), "раз запятая два");
+        }
+    }
+
+    #[test]
     fn other_words_are_left_alone() {
         for text in [
             "comas",
@@ -229,6 +360,9 @@ mod tests {
             "hashtags everywhere",
             "a hash browns sign",
             "the colonel",
+            "question marks everywhere",
+            "an exclamation marker",
+            "a question, mark it",
             "Plain text, nothing to do.",
             "",
         ] {

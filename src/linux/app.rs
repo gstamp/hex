@@ -26,7 +26,7 @@ use crate::desktop::host::{
     DesktopTranscriptionSnapshot, ListenerStatus,
 };
 use crate::desktop::i18n::tr_fill;
-use crate::linux::dictation::ListenerUpdate;
+use crate::linux::dictation::{ListenerUpdate, wake};
 use crate::linux::input::{LinuxHotkey, ListenerCommand};
 use crate::linux::service::{
     self as linux_service, Activation, Control, Published, ShortcutRoute, Status,
@@ -76,6 +76,8 @@ pub(crate) enum ShortcutTarget {
     ModelSwitch,
     /// Labs › Meeting shortcut: starts or stops recording a meeting.
     Meeting,
+    /// Labs › Screen recording shortcut: toggles the standalone recording.
+    ScreenshotRecord,
     /// Toggle mode's cancel shortcut.
     Cancel,
 }
@@ -111,11 +113,12 @@ enum ListenerStartup {
 impl Listener {
     fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+        wake();
     }
 
     /// A listener that already stopped has nothing to apply.
     fn update(&self, update: crate::linux::dictation::ListenerUpdate) {
-        let _ = self.updates.send(update);
+        let _ = self.updates.send(update).map(|()| wake());
     }
 
     fn finish(self) -> ListenerResult {
@@ -513,8 +516,7 @@ pub(crate) fn run(
     );
     server.serve(published.clone(), control.clone());
     let tray =
-        crate::linux::tray::start(host.clone(), published.clone(), control.clone(), shutdown)
-            .map(Arc::new);
+        crate::linux::tray::start(host.clone(), published.clone(), control.clone(), shutdown);
     linux_service::notify("READY=1");
     tracing::info!(pid = std::process::id(), "Hex instance ready");
 
@@ -924,7 +926,9 @@ impl LinuxDesktopHost {
             if let Some(marker) = reopen_marker() {
                 let _ = std::fs::remove_file(marker);
             }
-            self.error = Some(format!("Could not restart Hex: {error:#}"));
+            if !DesktopAction::RestartIntoUpdate.is_meeting_hold(&error) {
+                self.error = Some(format!("Could not restart Hex: {error:#}"));
+            }
         }
         // Settings may set up the transformations workspace at any time.
         if self.personal_commands_checked_at.elapsed() >= Duration::from_secs(2) {
@@ -1454,6 +1458,9 @@ impl LinuxDesktopHost {
             | DesktopAction::ConfirmUpdateSwitch
             | DesktopAction::WindowFocused => {
                 if let Err(error) = self.updater.act(&action) {
+                    if action.is_meeting_hold(&error) {
+                        return Ok(());
+                    }
                     self.error = Some(format!("Could not restart Hex: {error:#}"));
                     return Err(error);
                 }

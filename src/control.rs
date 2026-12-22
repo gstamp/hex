@@ -152,6 +152,18 @@ pub enum ControlCommand {
     MeetingRestoreTranscript {
         id: String,
     },
+    /// Labs › Import audio from the command line (macOS): import the audio
+    /// file at absolute `path` as a meeting, as Meetings › Import audio…
+    /// does. Answers with the new meeting's id once the import is under way.
+    MeetingImport {
+        path: std::path::PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        /// Where the meeting sits in the list, in Unix milliseconds; the
+        /// moment of import when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        started_at_ms: Option<u64>,
+    },
     SettingsGet {
         #[serde(default)]
         key: Option<String>,
@@ -533,24 +545,50 @@ pub enum PrintedTranscript {
 /// One transcript can answer more than one command: a `stop --print` of a
 /// print-only dictation joins the start's reply.
 #[derive(Clone, Debug)]
-pub struct PrintReply(Vec<SyncSender<PrintedTranscript>>);
+pub enum PrintReply {
+    Commands(Vec<SyncSender<PrintedTranscript>>),
+    /// A private capture. A concurrent `stop --print` must not receive it.
+    #[cfg(target_os = "macos")]
+    Translation(u64),
+}
 
 impl PrintReply {
     pub fn channel() -> (Self, Receiver<PrintedTranscript>) {
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-        (Self(vec![sender]), receiver)
+        (Self::Commands(vec![sender]), receiver)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn is_translation(&self) -> bool {
+        matches!(self, Self::Translation(_))
     }
 
     /// Answers both this reply's command and `other`'s with one transcript.
-    pub fn join(mut self, other: Self) -> Self {
-        self.0.extend(other.0);
-        self
+    pub fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Commands(mut replies), Self::Commands(extra)) => {
+                replies.extend(extra);
+                Self::Commands(replies)
+            }
+            #[cfg(target_os = "macos")]
+            (private @ Self::Translation(_), command)
+            | (command, private @ Self::Translation(_)) => {
+                command.send(PrintedTranscript::NotRecording);
+                private
+            }
+        }
     }
 
     /// Answers every waiting command; one that gave up is not told.
     pub fn send(self, transcript: PrintedTranscript) {
-        for reply in self.0 {
-            let _ = reply.send(transcript.clone());
+        match self {
+            Self::Commands(replies) => {
+                for reply in replies {
+                    let _ = reply.send(transcript.clone());
+                }
+            }
+            #[cfg(target_os = "macos")]
+            Self::Translation(id) => crate::translate::transcript(id, transcript),
         }
     }
 }
@@ -1036,6 +1074,64 @@ pub fn model_selection(
     model_selection_where(settings, model, language, labs)
 }
 
+/// The selection `hex model use` or `install` asks for, as
+/// [`model_selection`], and with a comma list for `language` (`en,es`) Auto
+/// plus the languages Labs › Only my languages limits it to, for the host to
+/// save as `labs.auto_languages`. Each listed language must be one the
+/// model's Auto can be limited to.
+pub fn model_request(
+    settings: &crate::app_settings::AppSettings,
+    model: &str,
+    language: Option<&str>,
+) -> Result<
+    (
+        crate::transcription::models::TranscriptionSelection,
+        Option<Vec<String>>,
+    ),
+    ControlError,
+> {
+    use crate::transcription::models::{self, AUTO_LANGUAGE};
+    let Some(list) = language.filter(|language| language.contains(',')) else {
+        return model_selection(settings, model, language).map(|selection| (selection, None));
+    };
+    let languages = crate::transcription::auto_languages::parse_list(list)
+        .map_err(|why| ControlError::new("invalid-value", why))?;
+    if !crate::labs::Feature::OnlyMyLanguages
+        .enabled_under(settings, crate::policy::Policy::current())
+    {
+        return Err(ControlError::new(
+            "disabled",
+            "a list of languages needs Labs › Only my languages: hex labs on only-my-languages",
+        ));
+    }
+    let selection = model_selection(settings, model, Some(AUTO_LANGUAGE))?;
+    let definition = models::definition(selection.model);
+    let offered = definition.auto_language_choices();
+    if offered.is_empty() {
+        return Err(ControlError::new(
+            "invalid-value",
+            format!(
+                "{} can't limit Auto to your languages; give it one language",
+                definition.name
+            ),
+        ));
+    }
+    if let Some(unknown) = languages
+        .iter()
+        .find(|code| !offered.contains(&code.as_str()))
+    {
+        return Err(ControlError::new(
+            "invalid-value",
+            format!(
+                "{} doesn't support {}",
+                definition.name,
+                models::language_name(unknown)
+            ),
+        ));
+    }
+    Ok((selection, Some(languages)))
+}
+
 /// [`model_selection`] against the Labs `settings` turn on rather than this
 /// process's switches, so `hex settings apply` can turn a model's lab on and
 /// choose the model in one payload.
@@ -1281,6 +1377,50 @@ pub fn memory_footprint() -> Option<u64> {
 mod tests {
     use super::*;
 
+    /// `hex model use whisper --language en,es` selects Auto and the list
+    /// Labs › Only my languages limits it to; one language is as before.
+    #[test]
+    fn a_language_list_selects_auto_limited_to_it() {
+        use crate::transcription::models::TranscriptionModelId;
+        let mut settings = crate::app_settings::AppSettings::default();
+        let whisper = TranscriptionModelId::WhisperLargeV3Turbo.as_str();
+        let error = model_request(&settings, whisper, Some("en,es")).unwrap_err();
+        assert_eq!(error.code, "disabled");
+        assert!(error.message.contains("hex labs on only-my-languages"));
+
+        settings.labs.only_my_languages = true;
+        let (selection, languages) = model_request(&settings, whisper, Some("en, es")).unwrap();
+        assert_eq!(selection.model, TranscriptionModelId::WhisperLargeV3Turbo);
+        assert_eq!(selection.language, "auto");
+        assert_eq!(languages, Some(vec!["en".to_owned(), "es".to_owned()]));
+        let (selection, languages) = model_request(&settings, whisper, Some("de")).unwrap();
+        assert_eq!((selection.language.as_str(), languages), ("de", None));
+
+        let refused = |model: TranscriptionModelId, list: &str| {
+            model_request(&settings, model.as_str(), Some(list))
+                .unwrap_err()
+                .code
+        };
+        // Nemotron 3.5 blocks other alphabets on Auto, so it takes a list.
+        let nemotron = TranscriptionModelId::Nemotron35Asr.as_str();
+        let (selection, _) = model_request(&settings, nemotron, Some("en,de")).unwrap();
+        assert_eq!(selection.language, "auto");
+        // No Auto, a language the model lacks, and Auto in the list are all
+        // refused.
+        assert_eq!(
+            refused(TranscriptionModelId::ParakeetV2, "en,es"),
+            "invalid-value"
+        );
+        assert_eq!(
+            refused(TranscriptionModelId::ParakeetV3, "en,ja"),
+            "invalid-value"
+        );
+        assert_eq!(
+            refused(TranscriptionModelId::WhisperLargeV3Turbo, "en,auto"),
+            "invalid-value"
+        );
+    }
+
     /// A listing says what the language setting does, how fast the model is
     /// and its family, under the CLI's snake_case names.
     #[test]
@@ -1434,6 +1574,15 @@ mod tests {
         crate::transcription::custom_models::remove(plain).unwrap();
         crate::transcription::models::set_test_models_dir(None);
         std::fs::remove_dir_all(models).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_printing_stop_cannot_read_a_translation() {
+        let (stop, receiver) = PrintReply::channel();
+        let destination = PrintReply::Translation(17).join(stop);
+        assert!(matches!(destination, PrintReply::Translation(17)));
+        assert_eq!(receiver.try_recv(), Ok(PrintedTranscript::NotRecording));
     }
 
     #[test]
@@ -1663,6 +1812,11 @@ mod tests {
             },
             ControlCommand::MeetingRestoreTranscript {
                 id: "1790000500000-1002".into(),
+            },
+            ControlCommand::MeetingImport {
+                path: "/Users/someone/Recordings/standup.m4a".into(),
+                title: Some("Weekly standup".into()),
+                started_at_ms: Some(1_790_000_500_000),
             },
             ControlCommand::SettingsGet { key: None },
             ControlCommand::SettingsSet {

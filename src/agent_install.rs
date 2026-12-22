@@ -16,9 +16,11 @@ use std::path::{Path, PathBuf};
 /// The guide "hex annotate skill" prints, embedded from the repository.
 pub(crate) use crate::control::cli::annotate_read::SKILL;
 
-/// The general hex skill: the guide the site serves at /hex/skill.md, so an
-/// agent that installs it and one that reads the page get the same words.
-pub(crate) const HEX_SKILL: &str = include_str!("../site/public/skill.md");
+/// The general hex skill, published as skills/hex/SKILL.md next to the other
+/// skills. The site serves the same words at /hex/skill.md (site/public/skill.md,
+/// kept identical by this module's tests and site/seo.test.ts), so an agent that
+/// installs it and one that reads the page get the same guide.
+pub(crate) const HEX_SKILL: &str = include_str!("../skills/hex/SKILL.md");
 
 /// A skill Hex ships: its folder under an agent's skills and its SKILL.md.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -39,15 +41,15 @@ const HEX: Skill = Skill {
 /// One coding agent that reads skills from a folder of its own.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Agent {
+    OpenCode,
     ClaudeCode,
     Codex,
-    OpenCode,
     Pi,
 }
 
 impl Agent {
-    /// Every agent the section lists, in its order.
-    pub(crate) const ALL: [Self; 4] = [Self::ClaudeCode, Self::Codex, Self::OpenCode, Self::Pi];
+    /// Every agent a list shows, in its order: OpenCode first, always.
+    pub(crate) const ALL: [Self; 4] = [Self::OpenCode, Self::ClaudeCode, Self::Codex, Self::Pi];
 
     /// The name the row shows; a product name, never translated.
     pub(crate) const fn name(self) -> &'static str {
@@ -770,17 +772,17 @@ mod tests {
             ..Paths::default()
         };
         let before = status(&paths);
-        assert!(before[0].found, "Claude Code's folder exists");
-        assert!(before[1].found, "Codex's folder exists");
-        assert!(!before[2].found, "OpenCode's folder is absent");
+        assert!(before[1].found, "Claude Code's folder exists");
+        assert!(before[2].found, "Codex's folder exists");
+        assert!(!before[0].found, "OpenCode's folder is absent");
         assert!(before[3].found, "Pi's folder exists");
-        assert_eq!(before[0].skill, SkillState::Missing);
+        assert_eq!(before[1].skill, SkillState::Missing);
         assert_eq!(
-            before[0].path,
+            before[1].path,
             home.join(".claude/skills/hex-annotate/SKILL.md")
         );
         assert_eq!(
-            before[1].path,
+            before[2].path,
             home.join(".agents/skills/hex-annotate/SKILL.md"),
             "Codex reads the shared copy"
         );
@@ -792,10 +794,10 @@ mod tests {
         // A skill Hex wrote reads current; an edited one reads outdated.
         install(&paths, Agent::ClaudeCode).unwrap();
         let installed = status(&paths);
-        assert_eq!(installed[0].skill, SkillState::Current);
-        assert_eq!(std::fs::read(&installed[0].path).unwrap(), SKILL.as_bytes());
-        std::fs::write(&installed[0].path, "an older skill").unwrap();
-        assert_eq!(status(&paths)[0].skill, SkillState::Outdated);
+        assert_eq!(installed[1].skill, SkillState::Current);
+        assert_eq!(std::fs::read(&installed[1].path).unwrap(), SKILL.as_bytes());
+        std::fs::write(&installed[1].path, "an older skill").unwrap();
+        assert_eq!(status(&paths)[1].skill, SkillState::Outdated);
     }
 
     #[test]
@@ -808,8 +810,8 @@ mod tests {
             ..Paths::default()
         };
         let statuses = status(&paths);
-        assert!(!statuses[1].found, "~/.agents alone is not a Codex install");
-        assert_eq!(statuses[1].skill, SkillState::Missing);
+        assert!(!statuses[2].found, "~/.agents alone is not a Codex install");
+        assert_eq!(statuses[2].skill, SkillState::Missing);
     }
 
     #[test]
@@ -867,8 +869,8 @@ mod tests {
         let shared = paths.shared_skill();
         write_file(&shared, SKILL);
         let statuses = status(&paths);
-        assert_eq!(statuses[1].skill, SkillState::Current);
-        assert_eq!(statuses[1].path, shared);
+        assert_eq!(statuses[2].skill, SkillState::Current);
+        assert_eq!(statuses[2].path, shared);
         assert_eq!(statuses[3].skill, SkillState::Current);
         assert_eq!(statuses[3].path, shared);
 
@@ -901,8 +903,8 @@ mod tests {
             ..Paths::default()
         };
         let statuses = status(&paths);
-        assert!(statuses[0].linked, "the folder is a symlink");
-        assert_eq!(statuses[0].skill, SkillState::Outdated);
+        assert!(statuses[1].linked, "the folder is a symlink");
+        assert_eq!(statuses[1].skill, SkillState::Outdated);
         install(&paths, Agent::ClaudeCode).unwrap();
         assert_eq!(
             std::fs::read_to_string(outside.join("hex-annotate/SKILL.md")).unwrap(),
@@ -948,9 +950,9 @@ mod tests {
         };
         install(&paths, Agent::OpenCode).unwrap();
         std::fs::write(paths.skill_path(Agent::OpenCode), "old").unwrap();
-        assert_eq!(status(&paths)[2].skill, SkillState::Outdated);
+        assert_eq!(status(&paths)[0].skill, SkillState::Outdated);
         install(&paths, Agent::OpenCode).unwrap();
-        assert_eq!(status(&paths)[2].skill, SkillState::Current);
+        assert_eq!(status(&paths)[0].skill, SkillState::Current);
     }
 
     #[test]
@@ -961,6 +963,14 @@ mod tests {
                 .starts_with("---\nname: hex\n"),
             "a SKILL.md"
         );
+        // skills/hex/SKILL.md is what the app installs; the site serves the
+        // same guide at /hex/skill.md. Compare lines so a CRLF checkout
+        // (`core.autocrlf` on Windows) doesn't read as drift.
+        assert_eq!(
+            HEX_SKILL.replace("\r\n", "\n"),
+            include_str!("../site/public/skill.md").replace("\r\n", "\n"),
+            "skills/hex/SKILL.md and site/public/skill.md must stay identical"
+        );
         assert_ne!(HEX_SKILL, SKILL);
         let temp = TempDir::new("hex-skill");
         let home = temp.path().join("home");
@@ -969,24 +979,24 @@ mod tests {
             home: home.clone(),
             ..Paths::default()
         };
-        assert_eq!(hex_status(&paths)[0].skill, SkillState::Missing);
+        assert_eq!(hex_status(&paths)[1].skill, SkillState::Missing);
 
         let path = install_hex(&paths, Agent::ClaudeCode).unwrap();
         assert_eq!(path, home.join(".claude/skills/hex/SKILL.md"));
         assert_eq!(std::fs::read(&path).unwrap(), HEX_SKILL.as_bytes());
-        assert_eq!(hex_status(&paths)[0].skill, SkillState::Current);
+        assert_eq!(hex_status(&paths)[1].skill, SkillState::Current);
         // Each skill is read on its own: hex-annotate is still missing, and
         // installing it leaves hex alone.
-        assert_eq!(status(&paths)[0].skill, SkillState::Missing);
+        assert_eq!(status(&paths)[1].skill, SkillState::Missing);
         install(&paths, Agent::ClaudeCode).unwrap();
-        assert_eq!(status(&paths)[0].skill, SkillState::Current);
+        assert_eq!(status(&paths)[1].skill, SkillState::Current);
         assert_eq!(std::fs::read(&path).unwrap(), HEX_SKILL.as_bytes());
 
         // An edited or older copy reads outdated, and installing replaces it.
         std::fs::write(&path, "an older skill").unwrap();
-        assert_eq!(hex_status(&paths)[0].skill, SkillState::Outdated);
+        assert_eq!(hex_status(&paths)[1].skill, SkillState::Outdated);
         install_hex(&paths, Agent::ClaudeCode).unwrap();
-        assert_eq!(hex_status(&paths)[0].skill, SkillState::Current);
+        assert_eq!(hex_status(&paths)[1].skill, SkillState::Current);
     }
 
     #[test]
@@ -1065,8 +1075,8 @@ mod tests {
             "Codex's shared copy is the one Pi reads, so Pi gets no second copy"
         );
         let after = hex_status(&paths);
-        assert_eq!(after[0].skill, SkillState::Current);
         assert_eq!(after[1].skill, SkillState::Current);
+        assert_eq!(after[2].skill, SkillState::Current);
         assert_eq!(after[3].skill, SkillState::Current);
         assert_eq!(after[3].path, home.join(".agents/skills/hex/SKILL.md"));
         assert!(!home.join(".pi/agent/skills/hex").exists());
@@ -1103,8 +1113,8 @@ mod tests {
             ..Paths::default()
         };
         let statuses = hex_status(&paths);
-        assert!(statuses[0].linked && statuses[2].linked);
-        assert_eq!(statuses[0].skill, SkillState::Outdated);
+        assert!(statuses[1].linked && statuses[0].linked);
+        assert_eq!(statuses[1].skill, SkillState::Outdated);
 
         assert!(
             install_all_detected_hex(&paths).is_empty(),

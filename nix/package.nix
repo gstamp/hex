@@ -86,12 +86,12 @@ let
       hash = "sha256-MJJiug3LfbKsuHcL2+LJk95+j5kk/MWzb5ihdBlHLmE=";
     };
     "rune-0.0.1" = {
-      rev = "ba5908636fc9d4dae6a3fd40ba67d495bb36c260";
-      hash = "sha256-MvHOB1CsrDA6Qbudf8ZREz7vEhJI5f58T+sSyU40Q0w=";
+      rev = "21b8b993dd96148fcda3d74081eb30c9cf01a5e6";
+      hash = "sha256-yQAW/R1XbBGGyJvkNrRzG72p87xoIQFzODiI44wGz30=";
     };
     "transcribe-cpp-sys-0.6.0" = {
-      rev = "48a100638f108a5c65ebce08658fb05a08cdf000";
-      hash = "sha256-PpNYoRHtEn+tfrXAsTUyd2vI7dHTw4Wohdk2xjK0s5I=";
+      rev = "e5570b1e4584eacfb075d245366dc22a940e0f6e";
+      hash = "sha256-BSVlIvzY3bTPEZNY4VOZHfoWrwkWM644ls/diJ+9VCo=";
     };
   };
   # The vendor tree names every Git crate `<name>-<version>`, so the rune
@@ -118,14 +118,16 @@ rustPlatform.buildRustPackage (finalAttrs: {
       ../resources
       ../assets
       ../packaging
-      # The Annotate skill the CLI reads into its instructions.
+      # The skills Hex embeds: hex-annotate, which the CLI reads into its
+      # instructions, and the general hex skill (skills/hex/SKILL.md), which
+      # src/agent_install.rs installs.
       ../skills
       # The iOS cleaner's instructions and Core ML loader, compared by tests.
       ../ios/HEXMobile/TranscriptCleanup.swift
       ../ios/HEXMobile/CleanupV3/CleanupV3Engine.swift
       # The Labs registry's published copy: a Rust test compares it to the registry.
       ../site/src/labs.json
-      # The general Hex agent skill embedded by src/agent_install.rs.
+      # The site's copy of skills/hex/SKILL.md, compared by a Rust test.
       ../site/public/skill.md
       # Third-party model and component notices: verified by Rust tests and shipped with the package.
       ../THIRD_PARTY_NOTICES.md
@@ -222,6 +224,15 @@ rustPlatform.buildRustPackage (finalAttrs: {
                 exit 1
               fi
               ln -sfn "$rune_vendor" $out/git/rune
+              # Rune's `crates/rune-paint/build.rs` parses shader constants from
+              # `../rune-render/src/shaders/*.wgsl`. Point `git/rune-render` at
+              # the vendored `rune-render-*` package beside it.
+              rune_render_vendor=$(basename "$(ls -d "$out/git"/rune-render-* | head -n 1)")
+              if [ ! -d "$out/git/$rune_render_vendor/src/shaders" ]; then
+                echo "nix/package.nix: $out/git/$rune_render_vendor/src/shaders is missing; rune-paint's build.rs needs it" >&2
+                exit 1
+              fi
+              ln -sfn "$rune_render_vendor" $out/git/rune-render
             '';
       });
 

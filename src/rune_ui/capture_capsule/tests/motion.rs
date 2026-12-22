@@ -247,7 +247,7 @@ fn play(
         crate::rune_ui::offscreen::runtime(state, view, (PANEL_W, PANEL_H), env(dark), text());
     rt.poll = Some(poll);
     rt.set_system_reduced_motion(variant == Variant::Reduced);
-    rt.scene.set_trace(trace);
+    rt.set_trace(trace);
     rt.frame(0.0);
     let mut next = 0;
     let mut samples = Vec::new();
@@ -291,7 +291,7 @@ fn play(
         });
         frame(&mut rt, index);
     }
-    if let Some(mut trace) = rt.scene.take_trace() {
+    if let Some(mut trace) = rt.take_trace() {
         trace.flush().unwrap();
     }
     let actions = actions.lock().unwrap().clone();
@@ -1024,7 +1024,7 @@ fn picker_scripts() -> Vec<PickerScript> {
             start: picker_aim(Mode::Area, [240.0, 160.0]),
             beats: vec![
                 (0.1, Do::Want(Some(Mode::Area))),
-                // Too small to record: it closes onto the release.
+                // A small drag still records, grown to the 36-point minimum.
                 (0.6, Do::Press([240.0, 160.0])),
                 (0.6, Do::Drag([262.0, 178.0], 0.15)),
                 (1.0, Do::Move([300.0, 180.0], 0.5)),
@@ -1111,7 +1111,7 @@ fn play_picker(
     );
     rt.poll = Some(picker::poll);
     rt.set_system_reduced_motion(variant == Variant::Reduced);
-    rt.scene.set_trace(trace);
+    rt.set_trace(trace);
     rt.frame(0.0);
     let mut pointer = script.start.pointer.unwrap_or([0.0, 0.0]);
     let mut glide: Option<Glide> = None;
@@ -1179,7 +1179,7 @@ fn play_picker(
         });
         frame(&mut rt, index);
     }
-    if let Some(mut trace) = rt.scene.take_trace() {
+    if let Some(mut trace) = rt.take_trace() {
         trace.flush().unwrap();
     }
     let actions = actions.lock().unwrap().clone();
@@ -1256,7 +1256,7 @@ fn the_picker_records_what_it_shows_and_comes_to_rest() {
             (
                 "onscreen-area",
                 vec![Action::Start(CaptureTarget::Area {
-                    rect: [300.0, 180.0, 360.0, 260.0]
+                    rect: [240.0, 160.0, 36.0, 36.0]
                 })]
             ),
             ("onscreen-modes", vec![]),
